@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width,initial-scale=1">
+    <title>Unsure Hub</title>
+    <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="container">
+    <section class="card">
+        <header class="header">
+            <div>
+                <h1>Unsure Hub</h1>
+                <div class="subtitle">Cat flap status</div>
+            </div>
+            <div id="connection" class="badge off"><span class="dot"></span><span id="connection-text">Loading…</span></div>
+        </header>
+        <div class="section-title"><h3>Hub</h3></div>
+        <div class="info-grid">
+            <p><strong>Firmware :</strong> <span id="firmware">-</span></p>
+            <p><strong>Date/time :</strong> <span id="time">-</span></p>
+            <p><strong>Flap session :</strong> <span id="session">-</span></p>
+            <p><strong>Flap clock :</strong> <span id="flap-clock">-</span></p>
+        </div>
+        <div class="section-title"><h3>Cat flap</h3></div>
+        <div class="info-grid">
+            <p><strong>Lock mode :</strong> <span id="lock-mode">-</span></p>
+            <p><strong>Last command :</strong> <span id="command-status">-</span></p>
+            <p><strong>Battery :</strong> <span id="battery">-</span></p>
+            <p><strong>Last event :</strong> <span id="last-event">-</span></p>
+        </div>
+        <div class="section-title"><h3>Pets</h3></div>
+        <div id="pets" class="info-grid"></div>
+    </section>
+    <section class="card">
+        <details id="debug">
+            <summary>Debug log</summary>
+            <p id="radio" class="muted">Loading…</p>
+            <pre id="log" class="log"></pre>
+        </details>
+    </section>
+    <section class="card">
+        <div class="links">
+            <a href="/">Refresh</a> · <a href="/api/status">API JSON</a> · <a href="/config">⚙️ Configuration</a>
+        </div>
+        <form method="POST" action="/restart" class="center">
+            <button type="submit" class="btn btn-light">Restart the hub</button>
+        </form>
+    </section>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>

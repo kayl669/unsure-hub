@@ -17,3 +17,8 @@ CONFIG_ESP_TASK_WDT_TIMEOUT_S=60
 CONFIG_ESP_TASK_WDT_EN=y
 CONFIG_ESP_TASK_WDT_INIT=y
 CONFIG_ESP_TASK_WDT_CHECK_IDLE_TASK_CPU0=n
+# HTTP server (3 internal + 7 clients), MQTT, OTA (UDP + TCP), mDNS, NTP and captive DNS.
+# With the default of 10, a few idle browser connections leave none for new requests.
+CONFIG_LWIP_MAX_SOCKETS=16
+# Desktop browsers send more than the default 512 bytes of request headers
+CONFIG_HTTPD_MAX_REQ_HDR_LEN=2048

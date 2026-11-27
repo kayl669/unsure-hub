@@ -1,37 +1,34 @@
 # Example Lovelace dashboard section for Home Assistant (MQTT Auto-Discovery).
-# Replace `catone` / `cattwo` with the pet names configured in bridge/config.json or PETS env var.
+# Pets are numbered by chip slot (1 to 8). The tiles show the names set on the hub;
+# rename a pet with text.catflap_pet_<slot>_name.
 type: grid
 columns: 2
 square: false
 cards:
   - type: tile
-    entity: sensor.catflap_catone
-    name: Cat One
+    entity: sensor.catflap_pet_1
     state_content: [state, since]
   - type: tile
-    entity: sensor.catflap_cattwo
-    name: Cat Two
+    entity: sensor.catflap_pet_2
     state_content: [state, since]
   - type: button
-    entity: button.catflap_flip_catone
-    name: Flip Cat One
+    entity: button.catflap_pet_1_flip
     icon: mdi:swap-horizontal
     show_state: false
     tap_action:
       action: perform-action
       perform_action: button.press
       target:
-        entity_id: button.catflap_flip_catone
+        entity_id: button.catflap_pet_1_flip
   - type: button
-    entity: button.catflap_flip_cattwo
-    name: Flip Cat Two
+    entity: button.catflap_pet_2_flip
     icon: mdi:swap-horizontal
     show_state: false
     tap_action:
       action: perform-action
       perform_action: button.press
       target:
-        entity_id: button.catflap_flip_cattwo
+        entity_id: button.catflap_pet_2_flip
   - type: tile
     entity: select.catflap_lock_mode
     name: Set Lock Mode

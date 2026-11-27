@@ -1,0 +1,41 @@
+// Persistent hub settings (NVS namespace "sfhub").
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#define NVS_NS       "sfhub"
+#define HUB_HOSTNAME "unsure-hub"
+#define HUB_AP_SSID  "SureFlap-hub"    // setup access point
+
+typedef struct {
+    // Wi-Fi
+    char wifi5_ssid[33];
+    char wifi5_pass[65];
+    char country[4];
+    uint8_t hub_mac[8];
+    // MQTT / Home Assistant
+    char mqtt_host[65];
+    uint16_t mqtt_port;
+    char mqtt_user[65];
+    char mqtt_pass[65];
+    char mqtt_prefix[33];
+    char disc_prefix[33];
+    // Flap
+    char pets[272];             // "1:Luna,2:Milo"
+    bool toggle_on_in;
+    char cf_lock[6];            // curfew fallback, "HH:MM"
+    char cf_unlock[6];
+    // Clock
+    char tz[48];                // POSIX TZ string
+    char ntp[65];
+    // OTA uploads and web interface (user "admin")
+    char ota_pass[65];
+} hub_cfg_t;
+
+extern hub_cfg_t g_cfg;
+
+void cfg_load(void);
+void cfg_save(void);
+void cfg_sanitize(hub_cfg_t *c);
+bool cfg_is_ready(void);        // enough to join the network

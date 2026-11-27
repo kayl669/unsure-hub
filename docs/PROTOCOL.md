@@ -10,20 +10,30 @@ This document summarizes the over-the-air protocol used between a **SureFlap Mic
 * **Channel:** `15` (2425 MHz)
 * **PAN ID:** `0x3421`
 * **Coordinator Short Address:** `0xfffe`
-* **Coordinator EUI-64:** Microchip OUI `80:1f:12:ff:fe:xx:xx:xx` (keep constant once paired)
-* **Check-in Cadence:** Once associated, the flap wakes every **5.56 seconds** and sends a `0x08` online beacon.
+* **Coordinator EUI-64:** the flap remembers it, so keep it constant once paired. The first release used `80:1f:12:ff:fe:xx:xx:xx`; an official hub captured later used another prefix. A coordinator using the address of the previous hub takes its flap over without a new pairing.
+* **Check-in Cadence:** Once associated, the flap wakes every few seconds (**5.56 s** reported for the first release, about 5 s observed later) and sends a `0x08` online beacon.
+* **Reply timing:** the flap misses a reply sent at once. With the ESP32-C5, it did not associate without delay and did with **3 ms** before the reply; the firmware applies this delay to every frame.
+* **Radio sharing:** the ESP32-C5 has one radio for Wi-Fi and 802.15.4. Without coexistence arbitration (`esp_coex_wifi_i154_enable`), about half or more of the Wi-Fi packets were lost. The firmware uses it with Wi-Fi modem sleep.
 
 ### Pairing & Session Handshake
 
-1. **Beacon Request (`0x07`):** Flap scans on Channel 15 when pairing button is pressed (or when hub is unreachable). Coordinator responds with a 7-byte beacon payload `{ 0xff, 0x45, 0x00, 0x00, 0x7e, 0x01|0x02, 0x00 }`.
-2. **Association (`0x01`, MAC command frame):** Coordinator responds with `{ 0x02, 0xfe, 0xff, 0x00 }`.
-3. **Start (`0x13 <ctr>`):** Coordinator responds with `{ 0x14, <hub_txseq>, <ctr>, 0x00 }`.
-4. **Periodic Check-in (`0x08 <ctr> ...`):**
-   * Normal (nothing to send): Coordinator replies `0x0a <hub_txseq> <dev_ctr>` (flap returns to sleep).
-   * Command pending: Coordinator replies **`0x09 <hub_txseq> <dev_ctr>`** ("stay awake, data pending").
+The beacon and association replies below follow captures of one official hub with one Cat Flap Connect; the first release used `0x45` in the beacon and `{ 0x02, 0xfe, 0xff, 0x00 }` for the association. The check-in and data replies are those of the first release.
+
+1. **Beacon Request (`0x07 0x2f`):** Flap scans on Channel 15 when the settings button is pressed or when its hub is unreachable. Two forms were captured: broadcast (short address `0xffff`), and addressed to the extended address of its hub with a MAC ACK request. Coordinator responds with a beacon `{ 0xff, 0x4f, 0x00, 0x00, 0x7e, 0x02, 0x00 }` (superframe, GTS, pending addresses, 3-byte payload). The firmware answers `0x01` instead of `0x02` to a request ending in `0x0f`.
+2. **Association (`0x01 ...`, MAC command frame):** Coordinator responds with `{ 0x02, 0x01, 0x00, 0x00 }` (short address `0x0001`, success).
+3. **Start (`0x13 <ctr> ...`):** Coordinator responds with `{ 0x14, <hub_txseq>, <ctr>, 0x00 }`, MAC ACK requested. This step did not appear in the official hub capture.
+4. **Periodic Check-in (`0x08 <ctr> <flags> <0xbe|0xbf> <HH> <MM> ...`):** `HH MM` is the flap clock, in clear. A flap set by an official hub showed UTC.
+   * Nothing to send and bit 0 of `<flags>` clear: Coordinator replies `0x0a <hub_txseq> <dev_ctr>` (flap returns to sleep).
+   * Bit 0 of `<flags>` set, or command pending: Coordinator replies **`0x09 <hub_txseq> <dev_ctr>`** ("stay awake, data pending").
    * Flap stays in RX for ~100–200 ms. Coordinator waits ~15 ms, then sends the `0x01` command frame (MAC ACK requested).
    * Flap acknowledges with a MiWi **`0x02`** frame; coordinator closes the window with `0x0a`.
-   * On the next check-in (5.56 s later), the flap echoes back the updated register(s) as `0x84` Report frames.
+   * On the next check-in, the flap echoes back the updated register(s) as `0x84` Report frames.
+5. **Data (`0x01 <seq> ...`):** Coordinator acknowledges with `0x02 <hub_txseq> <seq> 0x00`.
+
+**Not understood yet:**
+
+* The official hub answered check-ins with a counter of its own (4 bytes for `0x09`) and ended its data acknowledgement with `0xff`. Copying this made the flap repeat the same report forever.
+* Right after the flap rejoined it, the official hub sent an 18-byte message starting with `0x0e`, which this firmware does not send.
 
 ---
 
@@ -61,7 +71,7 @@ Equivalently, for any fixed frame length `L` within a session, the XOR of all ci
 
 $$\bigoplus_{i=4}^{L-1} \text{raw}[i] = \text{0x2C} \oplus \bigoplus_{i=4}^{L-1} k[i]$$
 
-For 12-byte single-register frames (`rlen = 1`, e.g. `setlock` and `writereg`), once `chk12 = XOR(raw[4..11])` is observed from any 12-byte report, byte 11 of any outbound 12-byte command is simply:
+For 12-byte single-register frames (`rlen = 1`, such as a write of the lock mode), once `chk12 = XOR(raw[4..11])` is observed from any 12-byte report, byte 11 of any outbound 12-byte command is simply:
 
 $$\text{raw}[11] = \text{chk12} \oplus \bigoplus_{i=4}^{10} \text{raw}[i]$$
 

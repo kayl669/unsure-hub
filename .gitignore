@@ -1,19 +1,13 @@
-# Firmware build artifacts & secrets
+# Build outputs, toolchains & secrets
+.pio/
 build/
 sdkconfig
 sdkconfig.old
+sdkconfig.esp32c5*
 managed_components/
 dependencies.lock
 src/secrets.h
 
-# Bridge runtime state, logs, config & built firmware artifacts
-bridge/data/
-bridge/firmware/*.bin
-bridge/firmware/ver.txt
-bridge/config.json
-bridge/state.json
-bridge/*.pcap
-bridge/*.log
-bridge/__pycache__/
-*.pyc
+# IDE & OS files
+.idea/
 .DS_Store

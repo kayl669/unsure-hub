@@ -1,3 +1,0 @@
-# Optional: only required when using MQTT transport (recommended for Home Assistant).
-# REST-only mode uses Python 3.9+ stdlib with zero third-party packages.
-paho-mqtt==2.1.0
