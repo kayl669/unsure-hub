@@ -34,22 +34,21 @@ jobs:
         shell: bash
         run: |
           . "$IDF_PATH/export.sh" > /dev/null
-          cd firmware
           VER="${GITHUB_REF_NAME}"
           if [ "${GITHUB_REF_TYPE}" != "tag" ]; then VER="1.0.0-${GITHUB_SHA::7}"; fi
           sed -i "s/set(PROJECT_VER .*)/set(PROJECT_VER \"${VER}\")/" CMakeLists.txt
           idf.py set-target esp32c5
           idf.py build
-          mkdir -p ../fw_out
-          cp build/sureflap_hub.bin ../fw_out/sureflap_hub.bin
-          printf "%s\n" "${VER}" > ../fw_out/ver.txt
-          esptool.py --chip esp32c5 merge_bin -o ../fw_out/sureflap_hub_merged.bin \
+          mkdir -p fw_out
+          cp build/sureflap_hub.bin fw_out/sureflap_hub.bin
+          printf "%s\n" "${VER}" > fw_out/ver.txt
+          esptool.py --chip esp32c5 merge_bin -o fw_out/sureflap_hub_merged.bin \
             --flash_mode dio --flash_freq 80m --flash_size 4MB \
             0x2000 build/bootloader/bootloader.bin \
             0x8000 build/partition_table/partition-table.bin \
             0xf000 build/ota_data_initial.bin \
             0x20000 build/sureflap_hub.bin
-          ls -lh ../fw_out/
+          ls -lh fw_out/
 
       - uses: actions/upload-artifact@v4
         with:

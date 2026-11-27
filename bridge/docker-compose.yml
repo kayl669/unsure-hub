@@ -25,12 +25,12 @@ services:
       # - CURFEW_LOCK=18:30
       # - CURFEW_UNLOCK=06:00
 
-  # Optional on-demand ESP-IDF v5.5.6 builder (only needed if you edit firmware/main/main.c):
+  # Optional on-demand ESP-IDF v5.5.6 builder (only needed if you edit src/main.c):
   #   docker compose --profile build run --rm firmware-builder
   firmware-builder:
     profiles: ["build"]
     build:
-      context: ../firmware
+      context: ..
       dockerfile: Dockerfile.builder
     volumes:
       - ./data/ota:/output

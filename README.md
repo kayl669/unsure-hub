@@ -55,7 +55,7 @@ With **MQTT Auto-Discovery** enabled, Home Assistant automatically discovers the
 3. On first boot, connect your phone/laptop to the open Wi-Fi network **`SureFlap-Hub-Setup`** and open **`http://192.168.4.1/`**.
 4. Enter your **Wi-Fi SSID/password** (5 GHz recommended) and your **Docker bridge server IP**, then click **Save & Reboot**. Settings are saved in NVS flash and survive wireless OTA updates.
 
-> **Building from source (optional):** Run `docker compose --profile build run --rm firmware-builder` (uses `espressif/idf:v5.5.6`, no local ESP-IDF install required) or compile directly with `idf.py set-target esp32c5 && idf.py build` inside `firmware/`.
+> **Building from source (optional):** Run `docker compose --profile build run --rm firmware-builder` (uses `espressif/idf:v5.5.6`, no local ESP-IDF install required) or compile directly with `idf.py set-target esp32c5 && idf.py build` from the project folder.
 
 ### 3. Pair the Cat Flap
 
