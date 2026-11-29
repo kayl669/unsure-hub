@@ -24,6 +24,7 @@ function petLine(pet) {
     const name = document.createElement('strong');
     name.textContent = `${pet.name} : `;
     line.append(name, pet.location);
+    if (pet.chip) line.append(element('span', {className: 'muted'}, ` (chip ${pet.chip})`));
     return line;
 }
 
@@ -31,6 +32,82 @@ function element(tag, attributes, ...children) {
     const node = Object.assign(document.createElement(tag), attributes);
     node.append(...children);
     return node;
+}
+
+// A chip read from the flap that no pet has yet: naming it adds the pet.
+function newChipRow(chip) {
+    return element('form', {method: 'POST', action: '/pets', className: 'new-chip'},
+        element('span', {}, `New chip ${chip}`),
+        element('input', {type: 'hidden', name: 'chip', value: chip}),
+        element('input', {name: 'name', placeholder: 'Pet name', required: true, maxLength: 31}),
+        element('button', {type: 'submit', className: 'btn btn-light btn-small'}, 'Add this pet'));
+}
+
+let shownChips = '';
+
+// Rebuilt only on a change, and never while a name is being typed.
+function showNewChips(chips) {
+    const list = document.getElementById('new-chips');
+    const content = JSON.stringify(chips);
+    if (content === shownChips || list.contains(document.activeElement)) return;
+    shownChips = content;
+    list.replaceChildren(...chips.map(newChipRow));
+}
+
+const NOT_A_PET = 9;
+
+// A passage of the flap with the form that names its chip or tells its direction.
+function passageRow(passage, pets) {
+    const select = element('select', {name: 'slot'}, element('option', {value: ''}, 'Choose a pet'));
+    for (let slot = 1; slot <= 8; slot++) {
+        const pet = pets.find(p => p.slot === slot);
+        select.append(element('option', {value: slot}, pet ? pet.name : `Pet ${slot}`));
+    }
+    select.append(element('option', {value: NOT_A_PET}, 'Not a pet'),
+        element('option', {value: 0}, 'Forget this chip'));
+    if (passage.ignored) select.value = NOT_A_PET;
+    else if (passage.slot) select.value = passage.slot;
+    const button = (value, label, disabled = false) => element('button',
+        {type: 'submit', name: 'action', value, disabled, className: 'btn btn-light btn-small'}, label);
+    // the direction bytes of other records mean nothing: only a named pet calibrates them
+    const unnamed = !passage.slot;
+    const who = passage.ignored ? 'Not a pet' : passage.pet ?? 'Unknown chip';
+    const record = passage.record > 1 ? `, record ${passage.record}` : '';
+    const direction = {in: 'came in', out: 'went out'}[passage.direction] ?? 'direction unknown';
+    return element('div', {className: passage.ignored ? 'passage ignored' : 'passage'},
+        element('p', {},
+            element('strong', {}, `${passage.time ?? '--:--:--'} ${who}`),
+            passage.ignored ? ' ' : ` - ${direction} `,
+            element('span', {className: 'muted'},
+                `(chip ${passage.chip_number ?? passage.chip}, code ${passage.code}${record})`)),
+        element('form', {method: 'POST', action: '/passage'},
+            element('input', {type: 'hidden', name: 'id', value: passage.id}),
+            select, button('pet', 'Name chip'), button('out', 'It went out', unnamed),
+            button('in', 'It came in', unnamed)));
+}
+
+function showCalibration(calibration) {
+    const lines = calibration.directions.map(d => `Record ${d.record}: going out ${d.out}, coming in ${d.in}`)
+        .concat(calibration.chips.map(c => `Chip ${c.chip} (record ${c.record}): ${c.pet ?? 'not a pet'}`));
+    if (lines.length) lines.unshift(`Flap session ${calibration.session}`);
+    if (calibration.readable.length) {
+        lines.unshift(`Chip numbers readable (session ${calibration.key_session}): `
+            + `record ${calibration.readable.join(' and ')}`);
+    }
+    document.getElementById('calibration').replaceChildren(
+        ...(lines.length ? lines : ['Nothing named yet']).map(text => element('div', {}, text)));
+}
+
+let shownPassages = '';
+
+// Rebuilt only on a change, and never while a choice is being made.
+function showPassages(s) {
+    const list = document.getElementById('passages');
+    const content = JSON.stringify([s.passages, s.pets.map(p => [p.slot, p.name])]);
+    if (content === shownPassages || list.contains(document.activeElement)) return;
+    shownPassages = content;
+    if (s.passages.length) list.replaceChildren(...s.passages.map(p => passageRow(p, s.pets)));
+    else list.textContent = 'Nothing since the hub started';
 }
 
 let listening = false;
@@ -62,6 +139,9 @@ function showStatus(s) {
     const pets = document.getElementById('pets');
     if (s.pets.length) pets.replaceChildren(...s.pets.map(petLine));
     else pets.textContent = 'No pet configured';
+    showNewChips(s.new_chips);
+    showPassages(s);
+    showCalibration(s.calibration);
 }
 
 async function refreshStatus() {
@@ -166,6 +246,9 @@ document.getElementById('listen').addEventListener('submit', event => {
     if (listening && !confirm('Is the other hub unplugged? This one will answer the flap again.')) {
         event.preventDefault();
     }
+});
+document.getElementById('reset-calibration').addEventListener('submit', event => {
+    if (!confirm('Forget every chip name and direction?')) event.preventDefault();
 });
 refreshStatus();
 setInterval(refreshStatus, 10000);

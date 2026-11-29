@@ -23,6 +23,7 @@ typedef struct {
     char disc_prefix[33];
     // Flap
     char pets[272];             // "1:Luna,2:Milo"
+    char chips[200];            // chip numbers by slot, "1:250268500000001"
     bool toggle_on_in;
     char cf_lock[6];            // curfew fallback, "HH:MM"
     char cf_unlock[6];
