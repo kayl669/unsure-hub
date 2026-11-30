@@ -493,6 +493,11 @@ void flap_request_lock(flap_t *f, int mode, int64_t now_ms)
     publish(f, FLAP_PUB_LOCK, 0);
 }
 
+void flap_refuse_lock(flap_t *f, int mode, const char *reason)
+{
+    if (mode >= 0 && mode < FLAP_LOCK_COUNT) fail_cmd(f, reason, mode);
+}
+
 void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms)
 {
     if (f->pending_target >= 0 && now_ms >= f->pending_deadline_ms) {

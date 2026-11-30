@@ -310,6 +310,11 @@ static void test_command_status_failures(void)
     spy.lock_ok = false;
     flap_request_lock(&f, FLAP_LOCK_CURFEW, 4000000);
     CHECK(f.pending_target < 0 && spy.failures == 3);
+
+    flap_refuse_lock(&f, FLAP_LOCK_KEEP_OUT, "listening");
+    CHECK(!strcmp(f.cmd_status, "failed: listening") && spy.failures == 4 && spy.locks == 4);    // not sent
+    flap_refuse_lock(&f, 9, "listening");
+    CHECK(spy.failures == 4);
 }
 
 static void test_lock_refused_without_verified_key(void)

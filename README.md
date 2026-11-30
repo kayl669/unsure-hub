@@ -20,7 +20,8 @@ No cloud account, no official SureFlap Hub, no companion server, no TLS hacks, a
 * **Auto-learning session keystream:** the hub recovers the flap's per-session XOR keystream on pair/re-pair and verifies it against NTP time before writing anything.
 * **Wi-Fi and 802.15.4 on one chip:** the ESP32-C5 has a single radio, shared through the ESP-IDF coexistence arbitration with Wi-Fi modem sleep. The hub connects over 5 GHz only.
 * **Takes over from a previous hub:** with the radio address of that hub, the flap keeps talking to "its" hub, without a new pairing.
-* **Status LED:** on the on-board RGB LED, green while the flap is connected, blinking orange while the hub waits for it, blinking red without Wi-Fi.
+* **Status LED:** on the on-board RGB LED, green while the flap is connected, blinking orange while the hub waits for it, blue in [listening mode](#listening), blinking red without Wi-Fi.
+* **Listening mode:** from the status page, the hub stays silent and [logs the exchanges of the flap with another hub](#listening).
 * **Web interface and wireless updates:** status page with a radio debug log, configuration page and ArduinoOTA-compatible updates.
 
 ---
@@ -61,7 +62,7 @@ Afterwards the hub's page is at **`http://unsure-hub.local/`** (or its IP addres
 
 <a id="secrets-h"></a>
 
-**Optional `secrets.h`:** copy `src/secrets.h.example` to `src/secrets.h` (git-ignored) to compile default settings into the firmware. They apply as long as the hub has saved nothing in flash. It saves all its settings at once, from the configuration page or when a pet is renamed: the stored values then win.
+**Optional `secrets.h`:** copy `src/secrets.h.example` to `src/secrets.h` (git-ignored) to compile default settings into the firmware. They apply as long as the hub has saved nothing in flash. It saves all its settings at once, from the configuration page or when a pet is renamed or the listening mode changes: the stored values then win.
 
 ### 3. Connect the Cat Flap
 
@@ -80,16 +81,37 @@ Lock commands stay refused until the hub has verified the session key against th
 
 #### Take over from a previous hub
 
-This is the method tested with a flap previously connected to an official hub. The ESP32 uses the radio address of that hub, so once the address is set, **the two must never be powered at the same time**.
+This is the method tested with a flap previously connected to an official hub. The ESP32 uses the radio address of that hub, so once the address is set, **the two must never be powered at the same time**, unless the ESP32 is [listening](#listening).
 
-1. Find the radio address of the previous hub, 16 hexadecimal digits in the order they have on air, with an IEEE 802.15.4 sniffer on channel 15.
-2. **Unplug the previous hub.**
-3. Enter the 16 digits in **Hub radio address** on the configuration page (or in `HUB_EUI64_INIT` of `secrets.h`). Saving restarts the ESP32.
-4. The flap looks for its hub by itself, in bursts about a minute apart.
+1. On the status page, press **Start listening**: the ESP32 logs the frames and answers none.
+2. Plug in the previous hub and wait until the flap is connected to it (press the flap's settings button if needed).
+3. In the debug log, find the `listen-hub` line: its **16 digits are the hub address**.
+4. **Unplug the previous hub.**
+5. Enter the 16 digits, as written in the log, in **Hub radio address** on the configuration page. Saving restarts the ESP32, still listening.
+6. On the status page, press **Stop listening**.
+7. The flap looks for its hub by itself, in bursts about a minute apart.
 
 #### Pair with the ESP32's own address
 
 Unplug any other hub, then press the settings/cog button of the flap (or power-cycle its batteries if it isn't paired to another hub). This path has not been confirmed with the current replies: if it stops at `beaconreq`, use the take-over method.
+
+<a id="listening"></a>
+
+#### Listening mode
+
+**Start listening**, on the status page, turns the ESP32 into an observer of the flap and another hub, for instance to study what this firmware does not send yet.
+
+* Nothing is sent, not even radio acknowledgements, so the other hub may use the same radio address.
+* The debug log shows the frames of both as if they were the ESP32's own: those of the flap as received (`beaconreq`, `assoc`, `start`, `online`, `data`, `ack`, `txcmd-ack`, `resync`), those of the other hub as sent (`txbeacon`, `txassoc`, `txstart`, `txsleep`, `txwake`, `txack`, `txcmd`). `unknown` and `txunknown` are messages the firmware does not name; a frame whose sender cannot be told yet is logged whole, as `raw`.
+* Check-ins and the replies sending the flap back to sleep are merged, with a count: only the latest of each is shown.
+* The reports of the flap are decoded as usual, so Home Assistant keeps following the pets. Commands to the flap are refused.
+* The ESP32 only holds the latest 60 lines. Keep the status page open: it keeps all those it receives, says when some were missed (a browser may slow down a hidden tab), and **Save the log** downloads them. **Clear the log** empties it, on the page and on the ESP32, with the password of the configuration page.
+* The mode is kept across restarts and updates. The LED is blue.
+
+Place the ESP32 where it hears both. It shares its radio with Wi-Fi, so a frame can be missed: repeat what you want to capture.
+
+> [!IMPORTANT]
+> Start listening **before** plugging in the other hub. If both use the same radio address, unplug the other hub before pressing **Stop listening**, erasing the settings or installing an older firmware, which ignores this mode.
 
 ### 4. Add Home Assistant Automations & Dashboard (`homeassistant/`)
 
@@ -190,10 +212,11 @@ See [`docs/PROTOCOL.md`](docs/PROTOCOL.md) for the full IEEE 802.15.4 / MiWi han
 
 The web pages are in `data/` (HTML, CSS and JavaScript). They are built into the firmware, so an update, USB or OTA, always installs matching pages. `{{NAME}}` markers are replaced by `src/web_ui.c`; the status page reads `/api/status`, and `/api/log` while its debug log is open. That log keeps the latest lines in memory (`src/debug_log.c`); reading it needs no password, so no line may carry a key. A new web file must be listed in both `src/CMakeLists.txt` and `platformio.ini`.
 
-The protocol logic (`src/flap.c`) is tested on the host:
+The protocol logic (`src/flap.c`) and the reading of the frames in listening mode (`src/listen.c`) are tested on the host:
 
 ```bash
 gcc -std=gnu11 -Wall -Wextra -Werror -I src src/flap.c test/test_flap.c -lm -o test_flap && ./test_flap
+gcc -std=gnu11 -Wall -Wextra -Werror -I src src/listen.c test/test_listen.c -o test_listen && ./test_listen
 ```
 
 ## Credits & License

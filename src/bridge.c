@@ -652,7 +652,8 @@ static void bridge_task(void *arg)
                 push_all();
                 break;
             case MSG_SET_LOCK:
-                flap_request_lock(&s_flap, m.data[0], now_ms());
+                if (hub_listening()) flap_refuse_lock(&s_flap, m.data[0], "the hub is in listening mode");
+                else flap_request_lock(&s_flap, m.data[0], now_ms());
                 break;
             case MSG_FLIP:
                 flap_flip_pet(&s_flap, m.data[0], flap_now());

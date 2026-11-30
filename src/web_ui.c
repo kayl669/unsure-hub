@@ -10,6 +10,7 @@
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_netif.h"
+#include "esp_random.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -172,6 +173,7 @@ static cJSON *status_json(const bridge_status_t *s)
     const flap_t *f = &s->flap;
     cJSON *o = cJSON_CreateObject();
     cJSON_AddStringToObject(o, "firmware", esp_app_get_description()->version);
+    cJSON_AddBoolToObject(o, "listening", hub_listening());
     add_opt_string(o, "time", s->time_valid ? s->time : NULL);
     cJSON_AddStringToObject(o, "mqtt", !g_cfg.mqtt_host[0] ? "not_configured"
                                        : s->mqtt_connected ? "connected" : "disconnected");
@@ -242,11 +244,17 @@ static esp_err_t log_get(httpd_req_t *r)
 {
     debug_line_t *lines = malloc(DEBUG_LOG_LINES * sizeof *lines);
     if (!lines) return httpd_resp_send_500(r);
-    int count = debug_log_copy(lines);
+    uint32_t first;
+    int count = debug_log_copy(lines, &first);
     hub_radio_t radio;
     hub_get_radio(&radio);
 
     cJSON *o = cJSON_CreateObject();
+    // the page keeps the lines it has received: these tell them apart
+    static uint32_t boot;
+    while (!boot) boot = esp_random();
+    cJSON_AddNumberToObject(o, "boot", boot);
+    cJSON_AddNumberToObject(o, "first", first);
     cJSON *ro = cJSON_AddObjectToObject(o, "radio");
     cJSON_AddBoolToObject(ro, "started", radio.started);
     cJSON_AddNumberToObject(ro, "channel", radio.channel);
@@ -271,6 +279,15 @@ static esp_err_t log_get(httpd_req_t *r)
     }
     free(lines);
     return send_json(r, o);
+}
+
+// Empties the log; the page then empties the lines it kept.
+static esp_err_t log_clear_post(httpd_req_t *r)
+{
+    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    debug_log_clear();
+    httpd_resp_set_status(r, "204 No Content");
+    return httpd_resp_send(r, NULL, 0);
 }
 
 static esp_err_t config_get(httpd_req_t *r);
@@ -484,6 +501,48 @@ static esp_err_t restart_post(httpd_req_t *r)
     return ESP_OK;
 }
 
+// ---- listening mode (station mode only) ----
+
+// Reads a short form into body. False if its size is unexpected or it cannot be read.
+static bool read_form(httpd_req_t *r, char *body, size_t size)
+{
+    if (r->content_len == 0 || r->content_len >= size) return false;
+    size_t got = 0;
+    while (got < r->content_len) {
+        int k = httpd_req_recv(r, body + got, r->content_len - got);
+        if (k <= 0) return false;
+        got += (size_t)k;
+    }
+    body[got] = '\0';
+    return true;
+}
+
+static esp_err_t back_to(httpd_req_t *r, const char *page)
+{
+    httpd_resp_set_status(r, "303 See Other");
+    httpd_resp_set_hdr(r, "Location", page);
+    return httpd_resp_send(r, NULL, 0);
+}
+
+static esp_err_t back_to_status(httpd_req_t *r)
+{
+    return back_to(r, "/");
+}
+
+// Form field: action = "on" or "off".
+static esp_err_t listen_post(httpd_req_t *r)
+{
+    if (!authorized(r) || !same_origin(r)) return ESP_OK;
+    char body[32], action[8] = "";
+    bool too_long = false;
+    if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
+    form_get(body, "action", action, sizeof action, &too_long);
+    if (strcmp(action, "on") && strcmp(action, "off"))
+        return message(r, "400 Bad Request", "Invalid request", "Choose on or off.", 0);
+    hub_set_listening(!strcmp(action, "on"));
+    return back_to_status(r);
+}
+
 // ---- captive portal (access point mode only) ----
 
 // Phones check for Internet access by fetching known URLs, which the captive DNS leads here:
@@ -501,7 +560,7 @@ static void start_server(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.stack_size = 8192;
     cfg.lru_purge_enable = true;
-    cfg.max_uri_handlers = 12;
+    cfg.max_uri_handlers = 16;    // the handlers beyond that number are not registered
     // leave sockets (CONFIG_LWIP_MAX_SOCKETS) for the captive DNS and OTA
     if (s_ap_mode) cfg.max_open_sockets = 4;
     httpd_handle_t server = NULL;
@@ -520,6 +579,8 @@ static void start_server(void)
         { .uri = "/api/status", .method = HTTP_GET,  .handler = status_get },
         { .uri = "/api/log",    .method = HTTP_GET,  .handler = log_get },
         { .uri = "/restart",    .method = HTTP_POST, .handler = restart_post },
+        { .uri = "/listen",     .method = HTTP_POST, .handler = listen_post },
+        { .uri = "/log/clear",  .method = HTTP_POST, .handler = log_clear_post },
     };
     for (size_t i = 0; i < sizeof common / sizeof common[0]; i++) httpd_register_uri_handler(server, &common[i]);
     if (s_ap_mode) {

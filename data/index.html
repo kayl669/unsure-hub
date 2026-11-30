@@ -34,9 +34,24 @@
         <div id="pets" class="info-grid"></div>
     </section>
     <section class="card">
+        <div class="section-title"><h3>Listening mode</h3></div>
+        <p class="muted">To follow the exchanges of the flap with another hub: this one sends nothing and logs the
+            frames of both in the debug log, as its own (<code>tx…</code> for those the other hub sends). Start
+            listening before plugging the other hub in, and unplug that hub before stopping. Kept across
+            restarts.</p>
+        <form method="POST" action="/listen" id="listen">
+            <p><strong>State :</strong> <span id="listen-state">-</span></p>
+            <button type="submit" class="btn btn-light btn-small" name="action" value="on" id="listen-button"
+                    disabled>Start listening</button>
+        </form>
+    </section>
+    <section class="card">
         <details id="debug">
             <summary>Debug log</summary>
             <p id="radio" class="muted">Loading…</p>
+            <p><button type="button" class="btn btn-light btn-small" id="save-log">Save the log</button>
+                <button type="button" class="btn btn-light btn-small" id="clear-log">Clear the log</button>
+                <span class="muted">All the lines received since this page was opened or the log cleared.</span></p>
             <pre id="log" class="log"></pre>
         </details>
     </section>

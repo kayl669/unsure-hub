@@ -148,6 +148,8 @@ void flap_sync_key(flap_t *f);
 void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms);
 void flap_command_progress(flap_t *f, bool acked);
 void flap_request_lock(flap_t *f, int mode, int64_t now_ms);
+// Reports a lock request that cannot be sent at all.
+void flap_refuse_lock(flap_t *f, int mode, const char *reason);
 void flap_flip_pet(flap_t *f, int slot, flap_time_t t);
 // Call regularly and after every event: command timeout and flap clock synchronisation.
 void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms);

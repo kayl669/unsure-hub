@@ -203,6 +203,17 @@ summary {
     overflow-wrap: anywhere
 }
 
+.btn:disabled {
+    opacity: .4;
+    cursor: default
+}
+
+.btn-small {
+    margin: 0;
+    padding: 7px 11px;
+    font-size: .85rem
+}
+
 [hidden] {
     display: none !important
 }

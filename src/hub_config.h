@@ -31,6 +31,8 @@ typedef struct {
     char ntp[65];
     // OTA uploads and web interface (user "admin")
     char ota_pass[65];
+    // Listening mode (status page): the flap talks to another hub, nothing is sent
+    bool listen;
 } hub_cfg_t;
 
 extern hub_cfg_t g_cfg;

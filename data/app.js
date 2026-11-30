@@ -27,8 +27,28 @@ function petLine(pet) {
     return line;
 }
 
+function element(tag, attributes, ...children) {
+    const node = Object.assign(document.createElement(tag), attributes);
+    node.append(...children);
+    return node;
+}
+
+let listening = false;
+
+function showListening(on) {
+    const button = document.getElementById('listen-button');
+    setText('listen-state', on ? 'listening, nothing is sent to the flap' : 'off, this hub answers the flap');
+    button.value = on ? 'off' : 'on';
+    button.textContent = on ? 'Stop listening' : 'Start listening';
+    button.disabled = false;
+    // the log is the point of this mode: open it once, when the mode is first seen
+    if (on && !listening) document.getElementById('debug').open = true;
+    listening = on;
+}
+
 function showStatus(s) {
     setConnection(s.mqtt === 'connected', MQTT_TEXT[s.mqtt]);
+    showListening(s.listening);
     setText('firmware', s.firmware);
     setText('time', s.time ?? 'waiting for NTP');
     setText('session', s.session
@@ -66,24 +86,87 @@ function logLine(line) {
     return `${line.time ?? '--:--:--'}  ${line.text}${count}`;
 }
 
-const debug = document.getElementById('debug');
+// The hub only holds its latest lines: the page keeps all those it receives.
+const MAX_LINES = 5000;
+const kept = new Map();    // oldest first, by boot of the hub and line number
+let lastBoot = null, nextLine = 0;
 
-// Only fetched while the log is open; newest line first.
+function keepLines(log) {
+    const note = text => kept.set(`note:${log.boot}:${log.first}`, {text: `---- ${text} ----`, count: 1});
+    if (log.boot !== lastBoot) {
+        if (lastBoot !== null) note('hub restarted');
+        lastBoot = log.boot;
+    } else if (log.first > nextLine) {
+        note(`${log.first - nextLine} lines missed`);
+    }
+    // a line already received is updated in place: its count may have grown
+    log.lines.forEach((line, i) => kept.set(`${log.boot}:${log.first + i}`, line));
+    nextLine = log.first + log.lines.length;
+    for (const key of kept.keys()) {
+        if (kept.size <= MAX_LINES) break;
+        kept.delete(key);
+    }
+}
+
+const keptLines = () => Array.from(kept.values(), logLine);
+
+function saveLog() {
+    const file = new Blob([keptLines().join('\n') + '\n'], {type: 'text/plain'});
+    const link = element('a', {href: URL.createObjectURL(file), download: 'unsure-hub-log.txt'});
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(link.href), 10000);    // after the download started
+}
+
+const debug = document.getElementById('debug');
+let clearings = 0;    // a log requested before the latest clearing is out of date
+
+function showLog() {
+    setText('log', keptLines().reverse().join('\n') || 'Nothing yet');
+}
+
+// Only fetched while the log is open or the hub is listening; newest line first.
 async function refreshLog() {
-    if (!debug.open) return;
+    if (!debug.open && !listening) return;
+    const asked = clearings;
     try {
         const response = await fetch('/api/log', {cache: 'no-store'});
         if (!response.ok) throw new Error(response.status);
         const log = await response.json();
+        if (asked !== clearings) return;
         // the time shows that the log is alive even when nothing new arrives
         setText('radio', `${radioText(log.radio)} - updated ${new Date().toLocaleTimeString()}`);
-        setText('log', log.lines.map(logLine).reverse().join('\n') || 'Nothing yet');
+        keepLines(log);
+        showLog();
     } catch (e) {
         setText('radio', 'Hub unreachable');
     }
 }
 
+// Empties the log of the hub, then the lines kept here: else the next request brings them back.
+async function clearLog() {
+    if (!confirm('Clear the log? Save it first to keep it.')) return;
+    try {
+        const response = await fetch('/log/clear', {method: 'POST'});
+        if (!response.ok) throw new Error(response.status);
+    } catch (e) {
+        alert('The log could not be cleared.');
+        return;
+    }
+    clearings++;
+    kept.clear();
+    lastBoot = null;    // the lines cleared before they were received are not missed ones
+    showLog();
+    refreshLog();
+}
+
 debug.addEventListener('toggle', refreshLog);
+document.getElementById('save-log').addEventListener('click', saveLog);
+document.getElementById('clear-log').addEventListener('click', clearLog);
+document.getElementById('listen').addEventListener('submit', event => {
+    if (listening && !confirm('Is the other hub unplugged? This one will answer the flap again.')) {
+        event.preventDefault();
+    }
+});
 refreshStatus();
 setInterval(refreshStatus, 10000);
 setInterval(refreshLog, 3000);
