@@ -9,7 +9,7 @@
 //
 // First boot (empty NVS, no compiled secrets.h):
 //   Starts open Wi-Fi AP "SureFlap-hub" -> http://192.168.4.1/ to configure
-//   Wi-Fi, MQTT, pets and time zone (persisted in NVS across OTAs).
+//   Wi-Fi, MQTT and time zone (persisted in NVS across OTAs).
 
 #include <string.h>
 #include <stdio.h>

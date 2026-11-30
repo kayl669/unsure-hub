@@ -42,9 +42,13 @@
         </form>
         <form method="POST" action="/command" class="controls" id="curfew-controls">
             <span><strong>Curfew :</strong> <span id="curfew-state">-</span></span>
+            <label>from <input type="time" name="lock_at" required></label>
+            <label>to <input type="time" name="unlock_at" required></label>
+            <button type="submit" class="btn btn-light btn-small">Save times</button>
             <button type="submit" class="btn btn-light btn-small" name="curfew" value="on" id="curfew-button"
                     disabled>Enable curfew</button>
         </form>
+        <p class="muted" id="curfew-note" hidden></p>
         <div class="section-title"><h3>Pets</h3></div>
         <div id="pets" class="table-scroll"></div>
         <p class="muted" id="access-note" hidden>Keep Out lets a pet go out but not back in, and Locked stops it both

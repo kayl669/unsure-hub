@@ -336,6 +336,71 @@ static void test_command_status_failures(void)
     CHECK(spy.failures == 4);
 }
 
+// acknowledges the write in flight and lets the next one go
+static void next_write(flap_t *f, int64_t ms)
+{
+    flap_command_progress(f, true);
+    flap_tick(f, at(10, 0, 0), ms);
+}
+
+static void test_curfew_written_into_the_flap(void)
+{
+    flap_t f = make(true, false);
+    flap_set_curfew_times(&f, 21 * 60 + 15, 7 * 60 + 30);
+    flap_write_curfew(&f, 0);
+    CHECK(spy.writes == 1 && spy.last_reg == 520 && spy.last_val == 21);
+    CHECK(!strcmp(f.cmd_status, "sending curfew times"));
+    flap_command_progress(&f, false);               // transmitted: wait for the ack
+    flap_tick(&f, at(10, 0, 0), 1000);
+    CHECK(spy.writes == 1);
+    next_write(&f, 2000);
+    CHECK(spy.writes == 2 && spy.last_reg == 521 && spy.last_val == 15);
+    next_write(&f, 3000);
+    CHECK(spy.writes == 3 && spy.last_reg == 522 && spy.last_val == 7);
+    next_write(&f, 4000);
+    CHECK(spy.writes == 4 && spy.last_reg == 523 && spy.last_val == 30);
+    next_write(&f, 5000);
+    CHECK(spy.writes == 4 && spy.locks == 0 && !strcmp(f.cmd_status, "curfew times written"));
+
+    // turned on while writing: the state, then the lock mode, after the times
+    flap_write_curfew(&f, 10000);
+    flap_request_curfew(&f, true, 10000);
+    CHECK(spy.locks == 0);
+    for (int i = 1; i <= 4; i++) next_write(&f, 10000 + i);
+    CHECK(spy.writes == 9 && spy.last_reg == FLAP_REG_CURFEW && spy.last_val == FLAP_CURFEW_STATE_ON);
+    next_write(&f, 10010);
+    CHECK(spy.locks == 1 && spy.last_lock == FLAP_LOCK_CURFEW);
+
+    // saved again while writing: written again afterwards
+    f.pending_target = -1;
+    flap_write_curfew(&f, 20000);
+    next_write(&f, 20001);
+    flap_set_curfew_times(&f, 22 * 60, 7 * 60 + 30);
+    flap_write_curfew(&f, 20002);                   // already writing
+    CHECK(spy.writes == 11);
+    for (int i = 0; i < 3; i++) next_write(&f, 20003 + i);
+    CHECK(spy.writes == 14 && spy.last_reg == 520 && spy.last_val == 22 && spy.failures == 0);
+
+    // another lock mode stops the writing
+    flap_request_lock(&f, FLAP_LOCK_UNLOCKED, 30000);
+    CHECK(!f.schedule.step && spy.failures == 1 && spy.locks == 2);
+}
+
+static void test_curfew_write_failures(void)
+{
+    flap_t f = make(false, false);                  // no verified key
+    flap_write_curfew(&f, 0);
+    CHECK(!spy.writes && spy.failures == 1 && strstr(spy.reason, "key verification"));
+
+    flap_t g = make(true, false);
+    flap_write_curfew(&g, 0);
+    flap_tick(&g, at(10, 0, 0), FLAP_CMD_TIMEOUT_MS);
+    CHECK(!g.schedule.step && spy.failures == 1 && strstr(spy.reason, "no answer"));
+    spy.write_ok = false;                           // busy, or listening
+    flap_write_curfew(&g, 100000);
+    CHECK(!g.schedule.step && spy.failures == 2);
+}
+
 static void test_lock_refused_without_verified_key(void)
 {
     flap_t f = make(false, false);
@@ -651,10 +716,23 @@ static void test_rename_and_unnamed_pets(void)
     flap_format_pets(&f.cfg, list, sizeof list);
     CHECK(strlen(list) == sizeof list - 1 && flap_parse_pets(list, pets));
 
-    // "" or the default name removes the name; a located pet stays known
-    CHECK(flap_rename_pet(&f, 3, "") && flap_rename_pet(&f, 4, "Pet 4") && flap_rename_pet(&f, 5, "   "));
-    CHECK(flap_pet_known(&f, 3) && !flap_pet_known(&f, 4) && !flap_pet_known(&f, 5));
-    CHECK(!f.cfg.pets[3][0]);
+    // the default name removes the name; a located pet stays known
+    CHECK(flap_rename_pet(&f, 3, "Pet 3") && flap_rename_pet(&f, 4, "Pet 4"));
+    CHECK(flap_pet_known(&f, 3) && !flap_pet_known(&f, 4) && !f.cfg.pets[3][0]);
+
+    // an empty name forgets the pet: name, chip, location and chip values named after it
+    f.st.calib.chips[0].slot = 3;
+    f.cfg_dirty = false;
+    CHECK(flap_rename_pet(&f, 3, "") && f.cfg_dirty);
+    CHECK(!flap_pet_known(&f, 3) && f.st.location[2] == FLAP_LOC_UNKNOWN && !f.st.since[2][0]);
+    CHECK(!f.st.calib.chips[0].slot);
+    static const uint8_t NUMBER[FLAP_CHIP_LEN] = { 1, 2, 3, 4, 5, 0 };
+    CHECK(flap_rename_pet(&f, 5, ""));
+    CHECK(!flap_add_pet(&f, NUMBER, "  "));
+    int slot = flap_add_pet(&f, NUMBER, "Felix");
+    CHECK(slot && (f.cfg.numbered & (1u << (slot - 1))));
+    CHECK(flap_rename_pet(&f, slot, "   "));
+    CHECK(!flap_pet_known(&f, slot) && !(f.cfg.numbered & (1u << (slot - 1))));
 }
 
 // One record of a long report: a pet at the flap. `event` makes the record unique.
@@ -1233,6 +1311,33 @@ static void test_records_curfew_applied_by_the_hub(void)
     CHECK(spy.records == 5);
 }
 
+static void test_curfew_times_changed_while_running(void)
+{
+    flap_t f = make_records(true);
+    flap_request_curfew(&f, true, 0);
+    flap_tick(&f, clock_at(12, 0), 100);
+    confirm(&f, REC_UNLOCKED, UTC + 5, 5000);
+    flap_tick(&f, clock_at(12, 0), 6000);
+    CHECK(spy.records == 1);
+    f.cfg_dirty = false;
+    flap_set_curfew_times(&f, 11 * 60, 13 * 60);     // the present time is now inside
+    uint16_t lo, hi;
+    flap_curfew_window(&f, &lo, &hi);
+    CHECK(f.cfg_dirty && lo == 11 * 60 && hi == 13 * 60);
+    flap_tick(&f, clock_at(12, 0), 7000);
+    CHECK(spy.records == 2 && sent_value(&f) == REC_KEEP_IN);
+    flap_set_curfew_times(&f, 24 * 60, 0);           // refused
+    CHECK(f.cfg.fallback_lock_min == 11 * 60);
+    // times once reported by the flap do not replace those of the hub curfew
+    f.st.curfew.valid = true;
+    f.st.curfew.lock_min = 60;
+    flap_curfew_window(&f, &lo, &hi);
+    CHECK(lo == 11 * 60 && hi == 13 * 60);
+    // nothing to write into it: its curfew is that of the hub
+    flap_write_curfew(&f, 8000);
+    CHECK(!spy.writes && !f.schedule.step && spy.failures == 0);
+}
+
 static void test_records_have_no_curfew_but_that_of_the_hub(void)
 {
     flap_t f = make_records(true);
@@ -1561,6 +1666,7 @@ static void test_chip_reading_without_a_free_pet(void)
 {
     flap_t f = make_records(true);
     for (int slot = 3; slot <= FLAP_MAX_PETS; slot++) CHECK(flap_rename_pet(&f, slot, "Other"));
+    f.cfg_dirty = false;
     flap_read_chips(&f, 0);
     feed_answer(&f, 101, 0x0183, 10000);
     feed_place(&f, 0x0184, TAG, REC_OUTDOOR, 3, 20000);
@@ -1647,6 +1753,8 @@ int main(void)
     test_16b_battery_updates_lock();
     test_curfew_schedule_and_telemetry();
     test_command_status_failures();
+    test_curfew_written_into_the_flap();
+    test_curfew_write_failures();
     test_lock_refused_without_verified_key();
     test_in_out_looked_in();
     test_toggle_on_in();
@@ -1681,6 +1789,7 @@ int main(void)
     test_records_lock_refusals();
     test_records_locked_and_repeated_requests();
     test_records_curfew_applied_by_the_hub();
+    test_curfew_times_changed_while_running();
     test_records_have_no_curfew_but_that_of_the_hub();
     test_records_curfew_ends();
     test_records_access_needs_the_place_of_the_chip();

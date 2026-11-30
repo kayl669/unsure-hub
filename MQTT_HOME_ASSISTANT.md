@@ -1,6 +1,6 @@
 # Unsure Hub — MQTT / Home Assistant
 
-The hub publishes the state of the cat flap through MQTT and creates the Home Assistant entities with MQTT Discovery, in a **SureFlap Cat Flap** device. No Home Assistant token or YAML is needed.
+The hub publishes the state of the cat flap through MQTT and creates the Home Assistant entities with MQTT Discovery, in a **SureFlap Cat Flap** device and one device per pet. No Home Assistant token or YAML is needed.
 
 Everything below is relative to the topic prefix, `sureflap` by default (**Topic prefix** on the configuration page).
 
@@ -28,7 +28,7 @@ Everything below is relative to the topic prefix, `sureflap` by default (**Topic
 | `<prefix>/pet/<slot>/access/available` | published, retained | `online` while that access can be set |
 | `<prefix>/event` | published, not retained | each passage of a pet |
 | `<prefix>/passage` | published, not retained | each record of a long report |
-| `<prefix>/command_failed` | published, not retained | a lock or access command that failed |
+| `<prefix>/command_failed` | published, not retained | a lock or access command, or a writing of the curfew times, that failed |
 | `<prefix>/debug` | published, not retained | messages of the protocol decoding, as text |
 | `<prefix>/lock_mode/set` | command | set the lock mode |
 | `<prefix>/pet/<slot>/location/set` | command | set the location of a pet |
@@ -69,7 +69,7 @@ Each `state` topic holds a plain value, and the matching `attrs` topic a JSON ob
 
 `slot` is `0`, and `pet`, `direction` or `chip_number` are `null`, while they are unknown; a record without a chip, or marked as not a pet, has `ignored` set. The first passage after a pairing is published before the chip can be read. Filter on `pet` and `direction` in your automations.
 
-`<prefix>/command_failed` gives the `target` (a lock mode, or a pet and its access), the `reason`, the `actual_lock_mode` and the `time`.
+`<prefix>/command_failed` gives the `target` (a lock mode, a pet and its access, or `curfew times`), the `reason`, the `actual_lock_mode` and the `time`.
 
 `<prefix>/debug` repeats the messages of the protocol decoding, which the hub also prints on the USB serial console.
 
@@ -83,12 +83,12 @@ Each `state` topic holds a plain value, and the matching `attrs` topic a JSON ob
 | `sensor.catflap_battery` | battery voltage |
 | `sensor.catflap_last_event` | last passage |
 
-**Pets** are numbered 1 to 8 (the chip slot of a register-based flap), so renaming one keeps its entities and history:
+**Pets** each have a device named after them, connected through the flap. They are numbered 1 to 8 (the chip slot of a register-based flap), so renaming one keeps its device, entities and history:
 
 | Entity | Role |
 |---|---|
-| `sensor.catflap_pet_1` | location (`inside` / `outside`) |
-| `text.catflap_pet_1_name` | the pet name (device page, *Configuration* section) |
+| `sensor.catflap_pet_1` | location (`inside` / `outside`), shown under the pet name |
+| `text.catflap_pet_1_name` | the pet name (device page of the pet, *Configuration* section) |
 | `select.catflap_pet_1_location` | sets the location to `inside` or `outside` |
 | `select.catflap_pet_1_access` | [pet access](#pet-access), for a flap using records |
 
@@ -120,4 +120,4 @@ data:
   payload: inside
 ```
 
-**Names:** edit the text entity, or publish the name to `<prefix>/pet/<slot>/name/set`. The hub saves it and updates the entity names, the last event and the web page. A pet the flap reports without a name appears as `Pet <slot>`, ready to be named. Clearing a name removes the entities of a pet the flap has never reported. A name you override in the Home Assistant entity settings takes precedence over the hub's.
+**Names:** type them on the status page, edit the text entity, or publish the name to `<prefix>/pet/<slot>/name/set`. The hub saves it and updates the entity names, the last event and the web page. A pet the flap reports without a name appears as `Pet <slot>`, ready to be named. An empty name forgets the pet, with its chip and location, and removes its entities; a chip still in the flap comes back at the next reading. A name you override in the Home Assistant entity settings takes precedence over the hub's.

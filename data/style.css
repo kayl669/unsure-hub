@@ -231,14 +231,6 @@ table.pets td {
     padding: 3px 4px
 }
 
-table.pets input {
-    width: 100%;
-    padding: 9px;
-    border: 1px solid var(--line);
-    border-radius: 9px;
-    font-size: .95rem
-}
-
 .passage {
     border-top: 1px solid var(--line);
     padding: 8px 0
@@ -309,8 +301,14 @@ table.pets input {
     gap: 6px
 }
 
+#pets input[name=name] {
+    width: 8em
+}
+
 .controls select,
-#pets select {
+.controls input,
+#pets select,
+#pets input {
     padding: 6px;
     border: 1px solid var(--line);
     border-radius: 9px

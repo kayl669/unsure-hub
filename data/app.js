@@ -49,9 +49,20 @@ function accessForm(pet, ready) {
         title: known ? '' : 'The flap has not told where it keeps this chip'}, select, button);
 }
 
+// The name of a pet, in a field changing it.
+function nameForm(pet) {
+    const button = element('button', {type: 'submit', className: 'btn btn-light btn-small'}, 'Save');
+    button.dataset.pet = pet.name;
+    return element('form', {method: 'POST', action: '/pets'},
+        element('input', {type: 'hidden', name: 'slot', value: pet.slot}),
+        element('input', {name: 'name', defaultValue: pet.name, maxLength: 31,
+            title: 'Name of the pet; save it empty to forget the pet'}),
+        button);
+}
+
 function petRow(pet, key) {
     const cell = (...content) => element('td', {}, ...content);
-    const name = cell(element('strong', {}, pet.name));
+    const name = cell(nameForm(pet));
     if (pet.chip) name.append(element('div', {className: 'muted chip'}, `chip ${pet.chip}`));
     const row = element('tr', {}, name, cell(pet.location), cell(positionForm(pet)));
     if (key) row.append(cell(element('strong', {}, pet.access ?? 'unknown')), cell(accessForm(pet, key.ready)));
@@ -77,7 +88,33 @@ function showPets(s) {
     if (content === shownPets || list.contains(document.activeElement)) return;
     shownPets = content;
     if (s.pets.length) list.replaceChildren(petTable(s.pets, s.command_key));
-    else list.textContent = 'No pet configured';
+    else list.textContent = 'No pet yet: they show up once the flap tells about them';
+}
+
+let shownTimes;    // the curfew times last put in their fields
+
+// The curfew and its times.
+function showCurfew(s, ready) {
+    const {enabled, lock_at, unlock_at, flap} = s.curfew;
+    const form = document.getElementById('curfew-controls');
+    // only on a change, so that times not yet saved are kept
+    if (shownTimes !== `${lock_at} ${unlock_at}`) {
+        shownTimes = `${lock_at} ${unlock_at}`;
+        form.elements.lock_at.value = lock_at;
+        form.elements.unlock_at.value = unlock_at;
+    }
+    const button = document.getElementById('curfew-button');
+    button.disabled = !ready && !enabled;
+    button.value = enabled ? 'off' : 'on';
+    button.textContent = enabled ? 'Disable curfew and unlock' : 'Enable curfew';
+    button.classList.toggle('active', enabled);
+    setText('curfew-state', enabled ? 'on' : 'off');
+    // a flap using records is kept in by the hub; another one keeps its own curfew
+    setText('curfew-note', s.command_key
+        ? 'While the curfew is on, the hub keeps the flap in between these times and unlocks it otherwise.'
+        : `The flap keeps its own curfew: saving writes these times into it${
+            flap ? ` (it has ${flap.lock_at} to ${flap.unlock_at})` : ''}.`);
+    document.getElementById('curfew-note').hidden = false;
 }
 
 let shownLock;    // the mode of the flap last put in the lock list
@@ -108,14 +145,7 @@ function sessionText(session, records) {
 function showControls(s) {
     const ready = !s.command_key || s.command_key.ready;
     showLock(s, ready);
-    const curfew = document.getElementById('curfew-button');
-    curfew.disabled = !ready && !s.curfew.enabled;
-    curfew.value = s.curfew.enabled ? 'off' : 'on';
-    curfew.textContent = s.curfew.enabled ? 'Disable curfew and unlock' : 'Enable curfew';
-    curfew.classList.toggle('active', s.curfew.enabled);
-    // the times of the configuration page are those the hub applies
-    const times = s.command_key ? ` (kept in ${s.curfew.times}, applied by the hub)` : '';
-    setText('curfew-state', (s.curfew.enabled ? 'on' : 'off') + times);
+    showCurfew(s, ready);
     document.getElementById('access-note').hidden = !s.command_key;
     // only a flap using records tells its chips
     document.getElementById('chip-controls').hidden = !s.command_key;
@@ -339,6 +369,12 @@ async function clearLog() {
 debug.addEventListener('toggle', refreshLog);
 document.getElementById('save-log').addEventListener('click', saveLog);
 document.getElementById('pets').addEventListener('submit', event => {
+    const name = event.target.elements.namedItem('name');
+    if (name && !name.value.trim()
+        && !confirm(`Forget ${event.submitter.dataset.pet}: its name, chip and position? A chip still in the flap `
+            + 'comes back at the next reading.')) {
+        event.preventDefault();
+    }
     const select = event.target.elements.access;
     if ((select?.value === 'Keep Out' || select?.value === 'Locked')
         && !confirm(`${select.value} for ${event.submitter.dataset.pet}: it may be shut outside. Continue?`)) {

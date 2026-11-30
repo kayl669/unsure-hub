@@ -168,6 +168,13 @@ static void add_opt_string(cJSON *o, const char *key, const char *value)
     else cJSON_AddNullToObject(o, key);
 }
 
+static void add_hhmm(cJSON *o, const char *key, unsigned minutes)
+{
+    char text[6];
+    snprintf(text, sizeof text, "%02u:%02u", minutes / 60u % 24u, minutes % 60u);
+    cJSON_AddStringToObject(o, key, text);
+}
+
 // Records of the long reports, newest first.
 static void add_passages(cJSON *o, const flap_t *f)
 {
@@ -261,13 +268,17 @@ static cJSON *status_json(const bridge_status_t *s)
     cJSON_AddStringToObject(o, "lock_mode", flap_lock_name(flap_reported_lock(f)));
     cJSON_AddStringToObject(o, "flap_mode", flap_lock_name(f->st.lock_mode));
     cJSON_AddStringToObject(o, "command_status", f->cmd_status);
-    uint16_t lo, hi;
-    flap_curfew_window(f, &lo, &hi);
-    char times[16];
-    snprintf(times, sizeof times, "%02u:%02u - %02u:%02u", lo / 60u % 24u, lo % 60u, hi / 60u % 24u, hi % 60u);
     cJSON *curfew = cJSON_AddObjectToObject(o, "curfew");
     cJSON_AddBoolToObject(curfew, "enabled", flap_curfew_enabled(f));
-    cJSON_AddStringToObject(curfew, "times", times);
+    add_hhmm(curfew, "lock_at", f->cfg.fallback_lock_min);
+    add_hhmm(curfew, "unlock_at", f->cfg.fallback_unlock_min);
+    if (f->st.curfew.valid) {    // the times the flap keeps itself
+        cJSON *own = cJSON_AddObjectToObject(curfew, "flap");
+        add_hhmm(own, "lock_at", f->st.curfew.lock_min);
+        add_hhmm(own, "unlock_at", f->st.curfew.unlock_min);
+    } else {
+        cJSON_AddNullToObject(curfew, "flap");
+    }
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
         cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f->st.battery.adc));
@@ -398,19 +409,6 @@ static const char *secret_hint(bool is_set)
     return is_set ? "unchanged if left blank" : "";
 }
 
-// The stored pet and chip lists as the rows of the form, one per slot.
-static void pet_table(const hub_cfg_t *c, char names[FLAP_MAX_PETS][FLAP_NAME_LEN],
-                      char chips[FLAP_MAX_PETS][FLAP_CHIP_TEXT])
-{
-    flap_cfg_t numbers;
-    if (!flap_parse_pets(c->pets, names)) memset(names, 0, FLAP_MAX_PETS * FLAP_NAME_LEN);
-    flap_parse_chips(c->chips, &numbers);    // keeps the entries preceding an invalid one
-    for (int i = 0; i < FLAP_MAX_PETS; i++) {
-        chips[i][0] = '\0';
-        if (numbers.numbered & (1u << i)) flap_format_chip(numbers.numbers[i], chips[i]);
-    }
-}
-
 static esp_err_t config_get(httpd_req_t *r)
 {
     if (!authorized(r)) return ESP_OK;
@@ -419,13 +417,7 @@ static esp_err_t config_get(httpd_req_t *r)
     snprintf(port, sizeof port, "%u", c->mqtt_port);
     char mac[17];
     for (int i = 0; i < 8; i++) snprintf(mac + 2 * i, 3, "%02x", c->hub_mac[i]);
-    char names[FLAP_MAX_PETS][FLAP_NAME_LEN], chips[FLAP_MAX_PETS][FLAP_CHIP_TEXT];
-    pet_table(c, names, chips);
     const var_t vars[] = {
-        { "P1", names[0] }, { "P2", names[1] }, { "P3", names[2] }, { "P4", names[3] },
-        { "P5", names[4] }, { "P6", names[5] }, { "P7", names[6] }, { "P8", names[7] },
-        { "C1", chips[0] }, { "C2", chips[1] }, { "C3", chips[2] }, { "C4", chips[3] },
-        { "C5", chips[4] }, { "C6", chips[5] }, { "C7", chips[6] }, { "C8", chips[7] },
         { "W5S", c->wifi5_ssid },
         { "W5P_HINT", secret_hint(c->wifi5_pass[0]) },
         { "CC", c->country },
@@ -436,8 +428,6 @@ static esp_err_t config_get(httpd_req_t *r)
         { "MQPRE", c->mqtt_prefix },
         { "MQDIS", c->disc_prefix },
         { "TOGGLE_CHECKED", c->toggle_on_in ? "checked" : "" },
-        { "CFLK", c->cf_lock },
-        { "CFUN", c->cf_unlock },
         { "MAC", mac },
         { "TZ", c->tz },
         { "NTP", c->ntp },
@@ -515,32 +505,6 @@ static void trim_spaces(char *s)
     s[n - start] = '\0';
 }
 
-// The pet table of the form (fields p1..p8 and c1..c8) into the stored lists. False if a
-// value contains a comma, which separates the entries.
-static bool parse_pet_table(const char *body, hub_cfg_t *n, bool *too_long)
-{
-    n->pets[0] = n->chips[0] = '\0';
-    for (int slot = 1; slot <= FLAP_MAX_PETS; slot++) {
-        char key[16], name[FLAP_NAME_LEN] = "", chip[24] = "", entry[64];
-        snprintf(key, sizeof key, "p%d", slot);
-        form_get(body, key, name, sizeof name, too_long);
-        snprintf(key, sizeof key, "c%d", slot);
-        form_get(body, key, chip, sizeof chip, too_long);
-        trim_spaces(name);
-        trim_spaces(chip);
-        if (strchr(name, ',') || strchr(chip, ',')) return false;
-        if (name[0]) {
-            snprintf(entry, sizeof entry, "%s%d:%s", n->pets[0] ? "," : "", slot, name);
-            strlcat(n->pets, entry, sizeof n->pets);
-        }
-        if (chip[0]) {
-            snprintf(entry, sizeof entry, "%s%d:%s", n->chips[0] ? "," : "", slot, chip);
-            strlcat(n->chips, entry, sizeof n->chips);
-        }
-    }
-    return true;
-}
-
 // Builds the new configuration in n. Returns NULL, or the reason why it is refused.
 static const char *parse_config(const char *body, hub_cfg_t *n)
 {
@@ -563,11 +527,8 @@ static const char *parse_config(const char *body, hub_cfg_t *n)
     if (!n->mqtt_user[0]) n->mqtt_pass[0] = '\0';
     GET("mqpre", mqtt_prefix);
     GET("mqdis", disc_prefix);
-    bool pets_ok = parse_pet_table(body, n, &too_long);
     char toggle[4];
     n->toggle_on_in = form_get(body, "toggle", toggle, sizeof toggle, &too_long);
-    GET("cflk", cf_lock);
-    GET("cfun", cf_unlock);
     GET("tz", tz);
     GET("ntp", ntp);
     GET_SECRET("ota", ota_pass);
@@ -586,14 +547,6 @@ static const char *parse_config(const char *body, hub_cfg_t *n)
     if (!n->mqtt_host[0]) return "The MQTT server is required.";
     if (!topic_prefix_ok(n->mqtt_prefix) || !topic_prefix_ok(n->disc_prefix))
         return "A topic prefix cannot contain + or #, nor start or end with /.";
-    char pets[FLAP_MAX_PETS][FLAP_NAME_LEN];
-    if (!pets_ok || !flap_parse_pets(n->pets, pets)) return "Pet names and chip numbers cannot contain a comma.";
-    flap_cfg_t check;
-    if (!flap_parse_chips(n->chips, &check))
-        return "Invalid chip number: 15 digits, or 10 hexadecimal digits, each used by one pet only.";
-    uint16_t minutes;
-    if (!flap_parse_hhmm(n->cf_lock, &minutes) || !flap_parse_hhmm(n->cf_unlock, &minutes))
-        return "Curfew times must be HH:MM.";
     if (strlen(n->ota_pass) < 8 && (s_ap_mode || n->ota_pass[0]))
         return "The OTA password needs at least 8 characters.";
     return NULL;
@@ -672,20 +625,26 @@ static esp_err_t back_to_status(httpd_req_t *r)
     return httpd_resp_send(r, NULL, 0);
 }
 
-// Form fields: chip (a number read from the flap) and the name of its pet.
+// Form fields: name, with slot to rename that pet (an empty name forgets it), or with chip
+// (a number read from the flap) to add its pet.
 static esp_err_t pet_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
-    char body[192], chip[24] = "", name[FLAP_NAME_LEN] = "";
+    char body[192], slot_text[4] = "", chip[24] = "", name[FLAP_NAME_LEN] = "";
     bool too_long = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
+    bool rename = form_get(body, "slot", slot_text, sizeof slot_text, &too_long);
     form_get(body, "chip", chip, sizeof chip, &too_long);
-    form_get(body, "name", name, sizeof name, &too_long);
+    bool named = form_get(body, "name", name, sizeof name, &too_long);
     trim_spaces(name);
+    long slot = strtol(slot_text, NULL, 10);
     uint8_t number[FLAP_CHIP_LEN];
-    if (too_long || !name[0] || strchr(name, ',') || !flap_parse_chip(chip, number))
+    bool ok = named && !too_long && !strchr(name, ',') &&
+              (rename ? slot >= 1 && slot <= FLAP_MAX_PETS : name[0] && flap_parse_chip(chip, number));
+    if (!ok)
         return message(r, "400 Bad Request", "Invalid pet", "A name without comma, 31 bytes at most, is required.", 0);
-    bridge_add_pet(number, name);
+    if (rename) bridge_rename_pet((int)slot, name);
+    else bridge_add_pet(number, name);
     return back_to_status(r);
 }
 
@@ -738,12 +697,13 @@ static esp_err_t location_post(httpd_req_t *r)
 
 // ---- commands to the flap (station mode only) ----
 
-// Form field, the button pressed: lock = a lock mode, curfew = "on" or "off", chips =
-// "read", or pet = a slot, with access = an access name chosen in its list.
+// Form fields: lock = a lock mode; chips = "read"; pet = a slot, with access = an access
+// name chosen in its list; or the curfew form: its times lock_at and unlock_at, with
+// curfew = "on" or "off" when that button was pressed.
 static esp_err_t command_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
-    char body[32], value[16] = "";
+    char body[64], value[16] = "", unlock_at[8] = "";
     bool too_long = false, ok = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
     if (form_get(body, "lock", value, sizeof value, &too_long)) {
@@ -751,8 +711,18 @@ static esp_err_t command_post(httpd_req_t *r)
         if ((ok = mode >= 0)) bridge_set_lock(mode);
     } else if (form_get(body, "chips", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
-    } else if (form_get(body, "curfew", value, sizeof value, &too_long)) {
-        if ((ok = !strcmp(value, "on") || !strcmp(value, "off"))) bridge_set_curfew(!strcmp(value, "on"));
+    } else if (form_get(body, "lock_at", value, sizeof value, &too_long)) {
+        uint16_t lo, hi;
+        form_get(body, "unlock_at", unlock_at, sizeof unlock_at, &too_long);
+        if (!flap_parse_hhmm(value, &lo) || !flap_parse_hhmm(unlock_at, &hi))
+            return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
+        bool pressed = form_get(body, "curfew", value, sizeof value, &too_long);
+        bool on = pressed && !strcmp(value, "on");
+        if ((ok = !pressed || on || !strcmp(value, "off"))) {
+            // saving the times, or turning the curfew on, also writes them into the flap
+            bridge_set_curfew_times(lo, hi, !pressed || on);
+            if (pressed) bridge_set_curfew(on);
+        }
     } else {
         char choice[12] = "";
         if (form_get(body, "pet", value, sizeof value, &too_long) &&

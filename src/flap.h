@@ -38,6 +38,9 @@
 #define FLAP_CLOCK_BUSY_MS   60000LL            // radio busy with another command
 #define FLAP_REG_HOUR        34
 #define FLAP_REG_MINUTE      35
+#define FLAP_REG_CURFEW      519       // the curfew block; writing FLAP_CURFEW_STATE_ON starts it
+#define FLAP_REG_LOCK_HOUR   520       // then its minute, the unlock hour and the unlock minute
+#define FLAP_CURFEW_STATE_ON 2
 
 enum {
     FLAP_LOCK_UNKNOWN = -1,
@@ -70,8 +73,8 @@ typedef enum {
 typedef struct {
     char pets[FLAP_MAX_PETS][FLAP_NAME_LEN];    // index = pet slot - 1, "" = not configured
     bool toggle_on_in;
-    uint16_t fallback_lock_min;                 // minutes after midnight
-    uint16_t fallback_unlock_min;
+    uint16_t fallback_lock_min;                 // curfew times, minutes after midnight
+    uint16_t fallback_unlock_min;               // (flap_set_curfew_times)
     uint8_t numbers[FLAP_MAX_PETS][FLAP_CHIP_LEN];    // chip number of each slot, see flap_parse_chips
     uint8_t numbered;                           // bit slot-1 set = the slot has a chip number
     uint16_t home_country;                      // see flap_country_number, 0 = unknown
@@ -228,7 +231,7 @@ typedef struct {
     uint32_t passage_id;
     uint8_t seen_hdr[2];    // session of the values below
     flap_seen_t seen[FLAP_LONG_RECORDS][FLAP_SEEN_CHIPS];
-    bool cfg_dirty;         // pet names or chip numbers of cfg changed: to be saved
+    bool cfg_dirty;         // names, chip numbers or curfew times of cfg changed: to be saved
     rec_learn_t learn;      // the change heard through another hub, to learn its key
     int64_t utc;            // time of the latest tick, 0 until the clock is synchronised
     int pending_pet;        // slot of the access command in flight, 0 = none
@@ -236,6 +239,13 @@ typedef struct {
     int64_t pet_deadline_ms;
     int curfew_sent, curfew_applied;    // lock mode of the hub curfew, -1 = none yet
     int64_t curfew_retry_ms;
+    struct {                    // writing the curfew into a flap which keeps its own
+        uint8_t step;           // 0 = idle, else the number of the write in flight
+        bool acked;             // that write
+        bool enable;            // then turn the curfew on
+        uint16_t lock_min, unlock_min;      // the times being written
+        int64_t deadline_ms;
+    } schedule;
     struct {                    // reading the memory of the flap
         bool wanted;            // to be started at next_ms
         uint8_t step;           // 0 = idle, 1 = requested, 2 = receiving its records
@@ -343,6 +353,13 @@ bool flap_key_proven(const flap_t *f);
 // curfew times. A flap using records only has one while the hub applies it.
 bool flap_in_curfew(const flap_t *f, flap_time_t t);
 void flap_curfew_window(const flap_t *f, uint16_t *lock_min, uint16_t *unlock_min);
+// Sets the curfew times of cfg, in minutes of the day: those of the hub curfew, and of the
+// curfew sensor for a flap which has not told its own.
+void flap_set_curfew_times(flap_t *f, uint16_t lock_min, uint16_t unlock_min);
+// Writes those times into a flap keeping its own curfew, one register per check-in; nothing
+// for a flap using records. A curfew requested meanwhile is turned on afterwards, another
+// lock mode stops the writing. A failure is reported like that of a command.
+void flap_write_curfew(flap_t *f, int64_t now_ms);
 const char *flap_lock_name(int mode);               // "Unknown" for an invalid mode
 int flap_lock_from_name(const char *name);          // -1 if not a mode name
 const char *flap_dir_name(int dir);
@@ -352,8 +369,9 @@ int flap_location_from_name(const char *name);      // "inside" or "outside", -1
 bool flap_pet_known(const flap_t *f, int slot);
 // The configured name, "Pet <slot>" without one, "unknown" for slot 0.
 void flap_pet_name(const flap_t *f, int slot, char *out, size_t len);
-// Name a pet; "" or the default name removes it. False if the slot or the name is invalid
-// (31 bytes at most, no comma nor control character).
+// Names a pet. An empty name forgets the pet, with its chip number and location; the default
+// name "Pet <slot>" only removes its name. False if the slot or the name is invalid (31
+// bytes at most, no comma nor control character).
 bool flap_rename_pet(flap_t *f, int slot, const char *name);
 // pets[] -> "1:Luna,2:Milo", the inverse of flap_parse_pets.
 void flap_format_pets(const flap_cfg_t *cfg, char *out, size_t len);

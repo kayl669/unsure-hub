@@ -107,12 +107,33 @@ void flap_pet_name(const flap_t *f, int slot, char *out, size_t len)
     else snprintf(out, len, "Pet %d", slot);
 }
 
+// Forgets a pet: its name, chip number and location, and the chip values named after it.
+static void erase_pet(flap_t *f, int slot)
+{
+    memset(f->cfg.pets[slot - 1], 0, FLAP_NAME_LEN);
+    f->cfg.numbered &= (uint8_t)~BIT_(slot - 1);
+    memset(f->cfg.numbers[slot - 1], 0, FLAP_CHIP_LEN);
+    f->st.location[slot - 1] = FLAP_LOC_UNKNOWN;
+    f->st.since[slot - 1][0] = '\0';
+    for (int i = 0; i < FLAP_MAX_CHIPS; i++) {
+        if (f->st.calib.chips[i].slot == slot) f->st.calib.chips[i].slot = 0;
+    }
+    if (f->pending_pet == slot) f->pending_pet = 0;    // its access is no longer followed
+    f->dirty = true;
+}
+
 bool flap_rename_pet(flap_t *f, int slot, const char *name)
 {
     if (slot < 1 || slot > FLAP_MAX_PETS) return false;
     while (*name == ' ') name++;
     size_t n = strlen(name);
     while (n && name[n - 1] == ' ') n--;
+    if (!n) {
+        erase_pet(f, slot);
+        f->cfg_dirty = true;
+        flog(f, "Pet %d is forgotten", slot);
+        return true;
+    }
     if (n >= FLAP_NAME_LEN) return false;
     for (size_t i = 0; i < n; i++) {
         // the comma separates the entries of the stored pet list
@@ -123,6 +144,7 @@ bool flap_rename_pet(flap_t *f, int slot, const char *name)
     if (n == strlen(fallback) && !memcmp(name, fallback, n)) n = 0;
     memmove(f->cfg.pets[slot - 1], name, n);
     memset(f->cfg.pets[slot - 1] + n, 0, FLAP_NAME_LEN - n);
+    f->cfg_dirty = true;
     flog(f, "Pet %d is now named '%s'", slot, n ? f->cfg.pets[slot - 1] : fallback);
     return true;
 }
@@ -312,8 +334,22 @@ uint16_t flap_country_number(const char *alpha2)
 
 void flap_curfew_window(const flap_t *f, uint16_t *lock_min, uint16_t *unlock_min)
 {
-    *lock_min = f->st.curfew.valid ? f->st.curfew.lock_min : f->cfg.fallback_lock_min;
-    *unlock_min = f->st.curfew.valid ? f->st.curfew.unlock_min : f->cfg.fallback_unlock_min;
+    // the curfew of a flap using records is that of the hub, kept in the times of cfg
+    bool own = f->st.curfew.valid && !f->st.records.key.valid;
+    *lock_min = own ? f->st.curfew.lock_min : f->cfg.fallback_lock_min;
+    *unlock_min = own ? f->st.curfew.unlock_min : f->cfg.fallback_unlock_min;
+}
+
+void flap_set_curfew_times(flap_t *f, uint16_t lock_min, uint16_t unlock_min)
+{
+    if (lock_min >= 24 * 60 || unlock_min >= 24 * 60) return;
+    f->cfg.fallback_lock_min = lock_min;
+    f->cfg.fallback_unlock_min = unlock_min;
+    f->cfg_dirty = true;
+    f->curfew_retry_ms = 0;    // the hub curfew follows at once
+    flog(f, "CURFEW times %02u:%02u - %02u:%02u", lock_min / 60u, lock_min % 60u, unlock_min / 60u,
+         unlock_min % 60u);
+    publish(f, FLAP_PUB_ALL, 0);
 }
 
 bool flap_in_curfew(const flap_t *f, flap_time_t t)
@@ -1139,7 +1175,10 @@ static void clock_tick(flap_t *f, flap_time_t t, int64_t now_ms)
         }
         return;
     }
-    if (!t.valid || !flap_key_proven(f) || f->pending_target >= 0 || now_ms < f->clock.next_ms) return;
+    if (!t.valid || !flap_key_proven(f) || f->pending_target >= 0 || f->schedule.step ||
+        now_ms < f->clock.next_ms) {
+        return;
+    }
     if (t.min < 1 || t.min >= 58 || t.sec >= 45) return;    // keep clear of the hour change
     int64_t since = now_ms - f->clock.synced_ms;
     bool due = !f->clock.synced || since >= FLAP_CLOCK_PERIOD_MS || t.dst != f->clock.dst ||
@@ -1153,12 +1192,94 @@ static void clock_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     }
 }
 
+// ---- curfew kept by the flap ----
+
+static void schedule_fail(flap_t *f, const char *reason)
+{
+    f->schedule.step = 0;
+    f->schedule.enable = false;
+    snprintf(f->cmd_status, sizeof f->cmd_status, "failed: %s", reason);
+    flog(f, "CURFEW times not written: %s", reason);
+    if (f->ops.command_failed) f->ops.command_failed(f->ops.ctx, "curfew times", reason);
+    publish(f, FLAP_PUB_LOCK, 0);
+}
+
+// Sends the write of the present step: the four times, then the state turning the curfew on.
+static bool schedule_send(flap_t *f, int64_t now_ms)
+{
+    uint16_t lock = f->schedule.lock_min, unlock = f->schedule.unlock_min;
+    const uint8_t times[4] = {
+        (uint8_t)(lock / 60), (uint8_t)(lock % 60), (uint8_t)(unlock / 60), (uint8_t)(unlock % 60)
+    };
+    unsigned i = f->schedule.step - 1u;
+    uint16_t reg = i < 4 ? (uint16_t)(FLAP_REG_LOCK_HOUR + i) : FLAP_REG_CURFEW;
+    uint8_t value = i < 4 ? times[i] : FLAP_CURFEW_STATE_ON;
+    f->schedule.acked = false;
+    f->schedule.deadline_ms = now_ms + FLAP_CMD_TIMEOUT_MS;
+    return f->ops.write_register && f->ops.write_register(f->ops.ctx, reg, value);
+}
+
+void flap_write_curfew(flap_t *f, int64_t now_ms)
+{
+    // while writing, the times of cfg are compared at the end
+    if (f->st.records.key.valid || f->schedule.step) return;
+    if (!flap_key_verified(f)) {
+        schedule_fail(f, "waiting for key verification");
+        return;
+    }
+    if (f->pending_target >= 0 || f->clock.step) {
+        schedule_fail(f, "another command is waiting");
+        return;
+    }
+    f->schedule.lock_min = f->cfg.fallback_lock_min;
+    f->schedule.unlock_min = f->cfg.fallback_unlock_min;
+    f->schedule.step = 1;
+    if (!schedule_send(f, now_ms)) {
+        schedule_fail(f, "the radio cannot send them now");
+        return;
+    }
+    snprintf(f->cmd_status, sizeof f->cmd_status, "sending curfew times");
+    publish(f, FLAP_PUB_LOCK, 0);
+}
+
+static void schedule_tick(flap_t *f, int64_t now_ms)
+{
+    if (!f->schedule.step) return;
+    if (!f->schedule.acked) {
+        if (now_ms >= f->schedule.deadline_ms) schedule_fail(f, "no answer from the flap");
+        return;
+    }
+    if (f->schedule.step < (f->schedule.enable ? 5 : 4)) {
+        f->schedule.step++;
+        if (!schedule_send(f, now_ms)) schedule_fail(f, "the radio cannot send them now");
+        return;
+    }
+    f->schedule.step = 0;
+    if (f->schedule.lock_min != f->cfg.fallback_lock_min ||
+        f->schedule.unlock_min != f->cfg.fallback_unlock_min) {
+        flap_write_curfew(f, now_ms);       // saved again meanwhile
+        return;
+    }
+    snprintf(f->cmd_status, sizeof f->cmd_status, "curfew times written");
+    flog(f, "CURFEW times written into the flap");
+    publish(f, FLAP_PUB_LOCK, 0);
+    if (f->schedule.enable) {
+        f->schedule.enable = false;
+        flap_request_lock(f, FLAP_LOCK_CURFEW, now_ms);
+    }
+}
+
 // ---- commands ----
 
 void flap_command_progress(flap_t *f, bool acked)
 {
-    if (f->clock.step) {            // not a lock command: leave its status alone
+    // a write of the clock or of the curfew is not a lock command: leave its status alone
+    if (f->clock.step) {
         if (acked) f->clock.acked = true;
+        return;
+    }
+    if (f->schedule.step) {
+        if (acked) f->schedule.acked = true;
         return;
     }
     snprintf(f->cmd_status, sizeof f->cmd_status, "%s", acked ? "acked" : "transmitted");
@@ -1169,6 +1290,13 @@ void flap_request_lock(flap_t *f, int mode, int64_t now_ms)
 {
     if (mode < 0 || mode >= FLAP_LOCK_COUNT) return;
     if (f->clock.step) clock_abort(f, "a lock command takes priority");
+    if (f->schedule.step) {
+        if (mode == FLAP_LOCK_CURFEW) {
+            f->schedule.enable = true;      // once its times are written
+            return;
+        }
+        schedule_fail(f, "a lock command takes priority");
+    }
     if (f->st.records.key.valid) {      // a flap using records
         if (mode == FLAP_LOCK_CURFEW) {
             flap_request_curfew(f, true, now_ms);
@@ -1212,6 +1340,7 @@ void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms)
         snprintf(reason, sizeof reason, "timeout waiting for flap (%s)", flap_lock_name(f->pending_target));
         fail_cmd(f, reason, -1);
     }
+    schedule_tick(f, now_ms);
     clock_tick(f, t, now_ms);
     curfew_tick(f, t, now_ms);
     list_tick(f, t, now_ms);
@@ -1611,7 +1740,7 @@ int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max)
 
 int flap_add_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], const char *name)
 {
-    if (is_blank(number) || !name[0]) return 0;
+    if (is_blank(number) || !name[strspn(name, " ")]) return 0;
     int slot = slot_of_number(f, number);
     for (int i = 0; i < FLAP_MAX_PETS && !slot; i++) {
         if (!(f->cfg.numbered & BIT_(i)) && f->cfg.pets[i][0] && str_ieq(f->cfg.pets[i], name)) slot = i + 1;

@@ -25,25 +25,8 @@
             <div class="field"><label>Topic prefix</label><input name="mqpre" maxlength="32" value="{{MQPRE}}"></div>
             <div class="field"><label>Discovery prefix</label><input name="mqdis" maxlength="32" value="{{MQDIS}}"></div>
 
-            <div class="section-title"><h3>Pets</h3></div>
-            <p class="muted">One row per pet. The chip number (15 digits, or 10 hexadecimal for other tags) is only
-                needed by flaps sending long reports; the chips they report can be added from the status page.</p>
-            <table class="pets">
-                <tr><th>#</th><th>Name</th><th>Chip number</th></tr>
-                <tr><td>1</td><td><input name="p1" maxlength="31" value="{{P1}}"></td><td><input name="c1" maxlength="19" value="{{C1}}"></td></tr>
-                <tr><td>2</td><td><input name="p2" maxlength="31" value="{{P2}}"></td><td><input name="c2" maxlength="19" value="{{C2}}"></td></tr>
-                <tr><td>3</td><td><input name="p3" maxlength="31" value="{{P3}}"></td><td><input name="c3" maxlength="19" value="{{C3}}"></td></tr>
-                <tr><td>4</td><td><input name="p4" maxlength="31" value="{{P4}}"></td><td><input name="c4" maxlength="19" value="{{C4}}"></td></tr>
-                <tr><td>5</td><td><input name="p5" maxlength="31" value="{{P5}}"></td><td><input name="c5" maxlength="19" value="{{C5}}"></td></tr>
-                <tr><td>6</td><td><input name="p6" maxlength="31" value="{{P6}}"></td><td><input name="c6" maxlength="19" value="{{C6}}"></td></tr>
-                <tr><td>7</td><td><input name="p7" maxlength="31" value="{{P7}}"></td><td><input name="c7" maxlength="19" value="{{C7}}"></td></tr>
-                <tr><td>8</td><td><input name="p8" maxlength="31" value="{{P8}}"></td><td><input name="c8" maxlength="19" value="{{C8}}"></td></tr>
-            </table>
-
             <div class="section-title"><h3>Cat flap</h3></div>
             <div class="field"><label class="check"><input type="checkbox" name="toggle" value="1" {{TOGGLE_CHECKED}}>Toggle inside / outside on every entry frame (units that report exits as entries)</label></div>
-            <div class="field"><label>Curfew fallback: lock time</label><input type="time" name="cflk" value="{{CFLK}}" required></div>
-            <div class="field"><label>Curfew fallback: unlock time</label><input type="time" name="cfun" value="{{CFUN}}" required></div>
             <div class="field"><label>Hub radio address, 16 hex digits as shown in the debug log. To take over a flap without pairing it, enter the address of its previous hub and keep that hub unplugged</label><input name="mac" maxlength="23" value="{{MAC}}"></div>
 
             <div class="section-title"><h3>Clock</h3></div>

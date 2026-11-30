@@ -29,7 +29,8 @@ static const char *TAG = "bridge";
 
 typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
                MSG_CHIP, MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
-               MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CONNECTED, MSG_READ_CHIPS } msg_type_t;
+               MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
+               MSG_READ_CHIPS } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -316,11 +317,16 @@ static void push_all(void)
 
 // ---- Home Assistant MQTT discovery ----
 
-// One entity of the "SureFlap Cat Flap" device. Topics are given relative to the prefix.
+#define HUB_DEVICE    "sureflap_esp32_hub"
+#define MANUFACTURER  "SureFlap (ESP32-C5 Local Hub)"
+
+// One entity, named within its device; without a name, it is the device itself. Topics are
+// given relative to the prefix.
 static cJSON *entity(const char *name, const char *unique_id, const char *entity_id, const char *icon)
 {
     cJSON *o = cJSON_CreateObject();
-    cJSON_AddStringToObject(o, "name", name);
+    if (name) cJSON_AddStringToObject(o, "name", name);
+    else cJSON_AddNullToObject(o, "name");
     cJSON_AddStringToObject(o, "unique_id", unique_id);
     cJSON_AddStringToObject(o, "default_entity_id", entity_id);
     cJSON_AddStringToObject(o, "icon", icon);
@@ -334,14 +340,31 @@ static void add_topic(cJSON *o, const char *key, const char *subtopic)
     cJSON_AddStringToObject(o, key, topic);
 }
 
-static void publish_entity(const char *component, const char *object_id, cJSON *o)
+// Adds the device of an entity, which Home Assistant groups its entities under.
+static cJSON *add_device(cJSON *o, const char *id, const char *name, const char *model)
 {
     cJSON *dev = cJSON_AddObjectToObject(o, "device");
     cJSON *ids = cJSON_AddArrayToObject(dev, "identifiers");
-    cJSON_AddItemToArray(ids, cJSON_CreateString("sureflap_esp32_hub"));
-    cJSON_AddStringToObject(dev, "name", "SureFlap Cat Flap");
-    cJSON_AddStringToObject(dev, "manufacturer", "SureFlap (ESP32-C5 Local Hub)");
-    cJSON_AddStringToObject(dev, "model", "Cat Flap Connect");
+    cJSON_AddItemToArray(ids, cJSON_CreateString(id));
+    cJSON_AddStringToObject(dev, "name", name);
+    cJSON_AddStringToObject(dev, "manufacturer", MANUFACTURER);
+    cJSON_AddStringToObject(dev, "model", model);
+    return dev;
+}
+
+// The device of a pet, of which the entity is one. Identified by the slot, so that renaming
+// the pet keeps it.
+static void add_pet_device(cJSON *o, int slot, const char *name)
+{
+    char id[32];
+    snprintf(id, sizeof id, HUB_DEVICE "_pet_%d", slot);
+    cJSON_AddStringToObject(add_device(o, id, name, "Pet"), "via_device", HUB_DEVICE);
+}
+
+// The device of the flap, for the entities which have none yet.
+static void add_flap_device(cJSON *o)
+{
+    cJSON *dev = add_device(o, HUB_DEVICE, "SureFlap Cat Flap", "Cat Flap Connect");
     cJSON_AddStringToObject(dev, "sw_version", esp_app_get_description()->version);
     esp_netif_ip_info_t ip;
     esp_netif_t *netif = esp_netif_get_default_netif();
@@ -350,6 +373,11 @@ static void publish_entity(const char *component, const char *object_id, cJSON *
         snprintf(url, sizeof url, "http://" IPSTR "/", IP2STR(&ip.ip));
         cJSON_AddStringToObject(dev, "configuration_url", url);
     }
+}
+
+static void publish_entity(const char *component, const char *object_id, cJSON *o)
+{
+    if (!cJSON_GetObjectItem(o, "device")) add_flap_device(o);
     if (!cJSON_GetObjectItem(o, "availability")) {    // else the entity lists its own topics
         add_topic(o, "availability_topic", "status");
         cJSON_AddStringToObject(o, "payload_available", "online");
@@ -392,11 +420,13 @@ static void announce_pet(int slot)
         snprintf(uid, sizeof uid, "sureflap_catflap_pet_%d%s", slot, suffix);
         snprintf(eid, sizeof eid, "%s.catflap_pet_%d%s", component, slot, suffix);
         if (i == 0) {
+            cJSON *where = entity(NULL, uid, eid, "mdi:cat");
+            add_pet_device(where, slot, name);
             snprintf(text, sizeof text, "pet/%d", slot);
-            publish_sensor(object_id, text, entity(name, uid, eid, "mdi:cat"));
+            publish_sensor(object_id, text, where);
         } else if (i == 1) {
-            snprintf(text, sizeof text, "Pet %d name", slot);
-            cJSON *field = entity(text, uid, eid, "mdi:rename");
+            cJSON *field = entity("Name", uid, eid, "mdi:rename");
+            add_pet_device(field, slot, name);
             cJSON_AddStringToObject(field, "entity_category", "config");
             cJSON_AddNumberToObject(field, "max", FLAP_NAME_LEN - 1);
             snprintf(text, sizeof text, "pet/%d/name", slot);
@@ -405,8 +435,8 @@ static void announce_pet(int slot)
             add_topic(field, "command_topic", text);
             publish_entity(component, object_id, field);
         } else if (i == 2) {
-            snprintf(text, sizeof text, "%s location", name);
-            cJSON *choice = entity(text, uid, eid, "mdi:home-map-marker");
+            cJSON *choice = entity("Location", uid, eid, "mdi:home-map-marker");
+            add_pet_device(choice, slot, name);
             cJSON *options = cJSON_AddArrayToObject(choice, "options");
             cJSON_AddItemToArray(options, cJSON_CreateString(flap_location_name(FLAP_LOC_INSIDE)));
             cJSON_AddItemToArray(options, cJSON_CreateString(flap_location_name(FLAP_LOC_OUTSIDE)));
@@ -417,8 +447,8 @@ static void announce_pet(int slot)
             publish_entity(component, object_id, choice);
         } else if (s_flap.st.records.key.valid) {
             s_access |= 1u << (slot - 1);
-            snprintf(text, sizeof text, "%s access", name);
-            cJSON *list = entity(text, uid, eid, "mdi:home-lock");
+            cJSON *list = entity("Access", uid, eid, "mdi:home-lock");
+            add_pet_device(list, slot, name);
             cJSON *options = cJSON_AddArrayToObject(list, "options");
             for (int access = 0; access < FLAP_ACCESS_COUNT; access++) {
                 cJSON_AddItemToArray(options, cJSON_CreateString(flap_access_name(access)));
@@ -444,6 +474,13 @@ static void announce_pet(int slot)
 // An empty retained configuration removes the entity from Home Assistant.
 static void forget_pet(int slot)
 {
+    // no retained state either: a new pet of the slot would show it
+    static const char *STATES[] = { "state", "attrs", "name", "access", "access/available" };
+    for (size_t i = 0; i < sizeof STATES / sizeof STATES[0]; i++) {
+        char subtopic[32];
+        snprintf(subtopic, sizeof subtopic, "pet/%d/%s", slot, STATES[i]);
+        publish_sub(subtopic, "", true);
+    }
     s_announced &= ~(1u << (slot - 1));
     s_access &= ~(1u << (slot - 1));
     for (size_t i = 0; i < PET_ENTITY_COUNT; i++) {
@@ -555,8 +592,6 @@ static void rename_pet(int slot, const char *name)
         push_pet(slot);             // show the current name again
         return;
     }
-    flap_format_pets(&s_flap.cfg, g_cfg.pets, sizeof g_cfg.pets);
-    cfg_save();
     if (flap_pet_known(&s_flap, slot)) {
         announce_pet(slot);         // the entity names follow the pet name
         push_pet(slot);
@@ -566,13 +601,15 @@ static void rename_pet(int slot, const char *name)
     push_last_event();
 }
 
-// Keeps the pet names and chip numbers changed from the web page.
-static void save_pets(void)
+// Keeps the pet names, chip numbers and curfew times changed while running.
+static void save_settings(void)
 {
     if (!s_flap.cfg_dirty) return;
     s_flap.cfg_dirty = false;
     flap_format_pets(&s_flap.cfg, g_cfg.pets, sizeof g_cfg.pets);
     flap_format_chips(&s_flap.cfg, g_cfg.chips, sizeof g_cfg.chips);
+    fmt_hhmm(g_cfg.cf_lock, s_flap.cfg.fallback_lock_min);
+    fmt_hhmm(g_cfg.cf_unlock, s_flap.cfg.fallback_unlock_min);
     cfg_save();
 }
 
@@ -672,6 +709,21 @@ void bridge_set_pet_location(int slot, int location)
     post(MSG_SET_LOCATION, data, sizeof data);
 }
 
+// MSG_RENAME: the slot followed by the name.
+void bridge_rename_pet(int slot, const char *name)
+{
+    uint8_t data[1 + FLAP_NAME_LEN * 2] = { (uint8_t)slot };
+    size_t n = strnlen(name, sizeof data - 1);    // a longer name is refused anyway
+    memcpy(data + 1, name, n);
+    post(MSG_RENAME, data, 1 + n);
+}
+
+void bridge_set_curfew_times(uint16_t lock_min, uint16_t unlock_min, bool write)
+{
+    const uint16_t times[3] = { lock_min, unlock_min, write };
+    post(MSG_CURFEW_TIMES, times, sizeof times);
+}
+
 void bridge_set_lock(int mode)
 {
     const uint8_t m = (uint8_t)mode;
@@ -739,10 +791,8 @@ static void on_mqtt_data(const esp_mqtt_event_handle_t e)
     if (slot < 1 || slot > FLAP_MAX_PETS) return;
     const char *rest = e->topic + h + 1;
     int rest_len = e->topic_len - h - 1;
-    uint8_t data[1 + sizeof payload] = { (uint8_t)slot };
     if (rest_len == 9 && !memcmp(rest, "/name/set", 9)) {
-        memcpy(data + 1, payload, n);
-        post(MSG_RENAME, data, 1 + (size_t)n);
+        bridge_rename_pet(slot, payload);
     } else if (rest_len == 13 && !memcmp(rest, "/location/set", 13)) {
         ESP_LOGI(TAG, "MQTT pet/%d/location/set -> %s", slot, payload);
         int location = flap_location_from_name(payload);
@@ -874,6 +924,13 @@ static void bridge_task(void *arg)
                     flap_request_curfew(&s_flap, m.data[0], now_ms());
                 }
                 break;
+            case MSG_CURFEW_TIMES: {
+                uint16_t times[3];
+                memcpy(times, m.data, sizeof times);
+                flap_set_curfew_times(&s_flap, times[0], times[1]);
+                if (times[2]) flap_write_curfew(&s_flap, now_ms());
+                break;
+            }
             case MSG_SET_LOCK:
                 if (hub_listening()) flap_refuse_lock(&s_flap, m.data[0], "the hub is in listening mode");
                 else flap_request_lock(&s_flap, m.data[0], now_ms());
@@ -930,7 +987,7 @@ static void bridge_task(void *arg)
             had_time = time_ok;
             push_all();
         }
-        save_pets();
+        save_settings();
         save_state();
         xSemaphoreGive(s_lock);
     }
