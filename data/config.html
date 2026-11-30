@@ -11,22 +11,6 @@
     <section class="card form">
         <h1>Unsure Hub setup</h1>
         <p class="muted">Configure Wi-Fi, MQTT and the cat flap. A password left blank keeps its current value, but the Wi-Fi one is dropped when the SSID changes, and the MQTT one without a user.</p>
-        <form method="POST" action="/location" {{POS_HIDDEN}}>
-            <div class="section-title"><h3>Pet positions</h3></div>
-            <p class="muted">Correct the position of a pet which did not use the flap. A button applies at once, without
-                restarting the hub; changes not yet saved below are lost.</p>
-            <table class="pets">
-                <tr><th>Name</th><th>Position</th><th>Set to</th></tr>
-                <tr {{H1}}><td>{{N1}}</td><td>{{L1}}</td><td><button class="btn btn-light btn-small" name="inside" value="1">Inside</button> <button class="btn btn-light btn-small" name="outside" value="1">Outside</button></td></tr>
-                <tr {{H2}}><td>{{N2}}</td><td>{{L2}}</td><td><button class="btn btn-light btn-small" name="inside" value="2">Inside</button> <button class="btn btn-light btn-small" name="outside" value="2">Outside</button></td></tr>
-                <tr {{H3}}><td>{{N3}}</td><td>{{L3}}</td><td><button class="btn btn-light btn-small" name="inside" value="3">Inside</button> <button class="btn btn-light btn-small" name="outside" value="3">Outside</button></td></tr>
-                <tr {{H4}}><td>{{N4}}</td><td>{{L4}}</td><td><button class="btn btn-light btn-small" name="inside" value="4">Inside</button> <button class="btn btn-light btn-small" name="outside" value="4">Outside</button></td></tr>
-                <tr {{H5}}><td>{{N5}}</td><td>{{L5}}</td><td><button class="btn btn-light btn-small" name="inside" value="5">Inside</button> <button class="btn btn-light btn-small" name="outside" value="5">Outside</button></td></tr>
-                <tr {{H6}}><td>{{N6}}</td><td>{{L6}}</td><td><button class="btn btn-light btn-small" name="inside" value="6">Inside</button> <button class="btn btn-light btn-small" name="outside" value="6">Outside</button></td></tr>
-                <tr {{H7}}><td>{{N7}}</td><td>{{L7}}</td><td><button class="btn btn-light btn-small" name="inside" value="7">Inside</button> <button class="btn btn-light btn-small" name="outside" value="7">Outside</button></td></tr>
-                <tr {{H8}}><td>{{N8}}</td><td>{{L8}}</td><td><button class="btn btn-light btn-small" name="inside" value="8">Inside</button> <button class="btn btn-light btn-small" name="outside" value="8">Outside</button></td></tr>
-            </table>
-        </form>
         <form method="POST" action="/config">
             <div class="section-title"><h3>Wi-Fi</h3></div>
             <div class="field"><label>SSID (5 GHz network)</label><input name="w5s" maxlength="32" value="{{W5S}}" required></div>

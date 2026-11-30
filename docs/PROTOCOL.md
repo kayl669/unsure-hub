@@ -168,7 +168,7 @@ The time is that of the long reports (year, month, day, hour, minute, second), i
 | Setting | Target | Value | Place | End |
 |---|---|---|---|---|
 | lock of the flap | `00 00 00 00 00 00 07` | `0x03` Keep In, `0x04` Locked, `0x05` Keep Out, `0x06` Unlocked | `0` | `2` |
-| access of a pet | chip number (6 bytes) and type (`1` microchip, `3` other tag) | `0x02` outdoor, `0x03` indoor only; `0x05` keep out and `0x04` locked are assumed from the lock modes, never seen | the chip's, in the memory of the flap | `0` |
+| access of a pet | chip number (6 bytes) and type (`1` microchip, `3` other tag) | `0x02` outdoor, `0x03` indoor only, `0x05` keep out, `0x04` locked (the last two never seen from another hub: sent by this firmware and checked at the flap) | the chip's, in the memory of the flap | `0` |
 
 The record types and these values agree with the `0x11` and `0x13` messages decoded by [PetHubLocal](https://github.com/plambrechtsen/pethublocal), which also gives `0x04` (not captured here), a curfew record `0x12` with four lock and unlock times (not used: the key does not reach that far), and the direction of a passage, in its bytes at offsets 23..24.
 
@@ -176,7 +176,7 @@ A flap answers a setting with a report starting with the same record, its last b
 
 A setting which changes nothing is only acknowledged: a 19 byte report with the acknowledgement of the command (type `0x00`, its number, data `11 00 00`).
 
-**Chips of the flap:** a command of type `0x01` with the data `11 00 ff` (as PetHubLocal asks for them) makes the flap send its memory, one setting record per place from place `0`. The first report holds the acknowledgement of the request (type `0x00`, number of the request, data `01 00 00`) and the record of place `0`; the next ones hold one record each (26 bytes). The flap sends a record once the previous one is acknowledged: type `0x00`, the number of that record, data `11 00 00`. Place `0` is the flap itself, chips follow from place `1`, and an empty place has the target of the flap. The flap was read up to place `13`; it can hold 32 chips.
+**Chips of the flap:** a command of type `0x01` with the data `11 00 ff` (as PetHubLocal asks for them) makes the flap send its memory, one setting record per place from place `0`. The first report holds the acknowledgement of the request (type `0x00`, number of the request, data `01 00 00`) and the record of place `0`; the next ones hold one record each (26 bytes), followed by the record of a passage made meanwhile (57 bytes), which the command key does not reach. The flap sends a record once the previous one is acknowledged: type `0x00`, the number of that record, data `11 00 00`. Place `0` is the flap itself, chips follow from place `1`, and an empty place has the target of the flap. The flap was read up to place `13`; it can hold 32 chips.
 
 **When to send:** the official hub sent a command as the reply to a check-in (`0x08`), which the flap acknowledged (`0x02`) before the hub sent `0x0a`. The flap ignored a command sent after `0x09`.
 

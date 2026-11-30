@@ -8,12 +8,20 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "record.h"
+
 #define FLAP_MAX_PETS        8
 #define FLAP_MAX_SESSIONS    4
 #define FLAP_NAME_LEN        32
 #define FLAP_KEY_LEN         27
 #define FLAP_DEDUP_SLOTS     32
 #define FLAP_CMD_TIMEOUT_MS  30000
+#define FLAP_CURFEW_RETRY_MS 60000     // after a lock change of the curfew which failed
+// reading the memory of a flap using records
+#define FLAP_LIST_WAIT_MS    20000     // after the flap connects
+#define FLAP_LIST_STEP_MS    45000     // longest wait for the next record
+#define FLAP_LIST_RETRY_MS   600000    // after a reading which got no answer
+#define FLAP_LIST_TRIES      3
 #define FLAP_STATE_VERSION   2
 // long reports (38, 69... bytes): see "Long reports" in docs/PROTOCOL.md
 #define FLAP_LONG_RECORDS    2      // records decoded in one report
@@ -42,6 +50,11 @@ enum {
 };
 
 typedef enum { FLAP_LOC_UNKNOWN, FLAP_LOC_INSIDE, FLAP_LOC_OUTSIDE } flap_location_t;
+// What a flap using records lets a pet do. The values of the last two are those of the lock
+// modes of the flap.
+typedef enum {
+    FLAP_ACCESS_OUTDOOR, FLAP_ACCESS_INDOOR, FLAP_ACCESS_KEEP_OUT, FLAP_ACCESS_LOCKED, FLAP_ACCESS_COUNT
+} flap_pet_access_t;
 typedef enum { FLAP_DIR_IN, FLAP_DIR_OUT, FLAP_DIR_TRIED_OUT, FLAP_DIR_LOOKED_IN } flap_dir_t;
 typedef enum { FLAP_CURFEW_UNKNOWN, FLAP_CURFEW_OPEN, FLAP_CURFEW_LOCKED } flap_curfew_t;
 
@@ -69,6 +82,7 @@ typedef struct {
     bool valid;
     uint8_t hour, min, sec;
     bool dst;           // daylight saving time in effect
+    int64_t utc;        // seconds since 1970
 } flap_time_t;
 
 typedef struct {
@@ -131,6 +145,14 @@ typedef struct {
     uint32_t last;                  // id of the latest passage with this value
 } flap_seen_t;
 
+// Where the flap keeps a chip and its access, learnt from its settings and its memory
+// (record.h).
+typedef struct {
+    uint8_t target[REC_TARGET_LEN];     // the chip number and its type
+    uint8_t place;
+    uint8_t access;                     // value of its setting (record.h), 0 = free entry
+} flap_access_t;
+
 // Everything that survives a reboot.
 typedef struct {
     uint32_t version;
@@ -155,7 +177,13 @@ typedef struct {
     uint8_t location[FLAP_MAX_PETS];    // flap_location_t
     char since[FLAP_MAX_PETS][9];
     flap_calib_t calib;
-    flap_chip_key_t chip_key;   // keep last: states saved before it existed end here
+    flap_chip_key_t chip_key;   // states saved before it existed end here
+    struct {
+        rec_key_t key;                          // to send settings to a flap using records
+        flap_access_t chips[FLAP_MAX_PETS];
+    } records;                  // states saved before it existed end here
+    uint8_t hub_curfew;         // the hub applies the curfew times to a flap using records
+                                // keep last: states saved before it existed end here
 } flap_state_t;
 
 typedef struct {
@@ -169,6 +197,9 @@ typedef struct {
     bool (*write_register)(void *ctx, uint16_t reg, uint8_t value);
     // The key given by set_key turned out to be wrong.
     void (*revoke_key)(void *ctx);
+    // Queue a command made with record.h for the next check-in; false if one is waiting.
+    // A background command gives way to the next one and its progress is not reported.
+    bool (*send_record)(void *ctx, const uint8_t *frame, size_t n, bool background);
     void (*log)(void *ctx, const char *msg);
 } flap_ops_t;
 
@@ -198,8 +229,29 @@ typedef struct {
     uint8_t seen_hdr[2];    // session of the values below
     flap_seen_t seen[FLAP_LONG_RECORDS][FLAP_SEEN_CHIPS];
     bool cfg_dirty;         // pet names or chip numbers of cfg changed: to be saved
+    rec_learn_t learn;      // the change heard through another hub, to learn its key
+    int64_t utc;            // time of the latest tick, 0 until the clock is synchronised
+    int pending_pet;        // slot of the access command in flight, 0 = none
+    uint8_t pending_access; // its value (record.h)
+    int64_t pet_deadline_ms;
+    int curfew_sent, curfew_applied;    // lock mode of the hub curfew, -1 = none yet
+    int64_t curfew_retry_ms;
+    struct {                    // reading the memory of the flap
+        bool wanted;            // to be started at next_ms
+        uint8_t step;           // 0 = idle, 1 = requested, 2 = receiving its records
+        uint8_t tries;
+        bool ack_due;           // record `ack` is still to be acknowledged
+        bool last;              // the last place was read
+        uint16_t request, ack;  // numbers of the request and of the record
+        uint32_t chips;         // bit place-1 = a chip was read there
+        int64_t next_ms, deadline_ms;
+        char status[64];        // for the user, "" before the first reading
+    } list;
 } flap_t;
 
+// Whether a stored state of this many bytes can be loaded, that of an earlier firmware
+// included: its missing end is then zero.
+bool flap_state_size_ok(size_t size);
 // saved may be NULL (or of another version): start from an empty state.
 void flap_init(flap_t *f, const flap_cfg_t *cfg, const flap_ops_t *ops, const flap_state_t *saved);
 // Push the active session key to the radio, if it is complete and verified.
@@ -210,7 +262,36 @@ void flap_command_progress(flap_t *f, bool acked);
 void flap_request_lock(flap_t *f, int mode, int64_t now_ms);
 // Reports a lock request that cannot be sent at all.
 void flap_refuse_lock(flap_t *f, int mode, const char *reason);
-void flap_flip_pet(flap_t *f, int slot, flap_time_t t);
+// A command another hub sends to the flap, heard in listening mode: it teaches the key of
+// its session and where the flap keeps the chips.
+void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t);
+// Whether settings can be sent: the key of the current session of the flap is known.
+bool flap_command_key_ready(const flap_t *f);
+// The flap has connected to the hub, or come back after a silence: the memory of a flap
+// using records is read shortly after.
+void flap_connected(flap_t *f, int64_t now_ms);
+// Reads that memory at once: where the flap keeps each chip and its access. A chip of no
+// configured pet is added as a new pet (cfg), in a free slot.
+void flap_read_chips(flap_t *f, int64_t now_ms);
+// Reports such a reading that cannot be started at all.
+void flap_refuse_chips(flap_t *f, const char *reason);
+// Turns the curfew on or off. A flap using records is not told about it: the hub keeps it
+// in at the curfew times and unlocks it otherwise, until another lock mode is chosen or the
+// curfew is turned off, which unlocks the flap.
+void flap_request_curfew(flap_t *f, bool on, int64_t now_ms);
+bool flap_curfew_enabled(const flap_t *f);
+// The lock mode to show: Curfew while the hub applies the curfew, else that of the flap.
+int flap_reported_lock(const flap_t *f);
+// Sets what a pet may do (FLAP_ACCESS_*).
+void flap_request_access(flap_t *f, int slot, int access, int64_t now_ms);
+// Reports such a request that cannot be sent at all.
+void flap_refuse_access(flap_t *f, int slot, int access, const char *reason);
+// The access of a pet (FLAP_ACCESS_*), -1 if it cannot be set: the flap has not told where
+// it keeps its chip.
+int flap_pet_access(const flap_t *f, int slot);
+// "Unlocked", "Indoor only", "Keep Out", "Locked", or "unknown".
+const char *flap_access_name(int access);
+int flap_access_from_name(const char *name);        // -1 if not an access name
 // Sets the location of a known pet by hand, e.g. after it used another door. False if the pet
 // is unknown or the location is neither FLAP_LOC_INSIDE nor FLAP_LOC_OUTSIDE.
 bool flap_set_pet_location(flap_t *f, int slot, int location, flap_time_t t);
@@ -258,6 +339,8 @@ bool flap_key_verified(const flap_t *f);
 // True once no whole hour offset of the flap clock could explain the observations. Only
 // then is the clock written automatically.
 bool flap_key_proven(const flap_t *f);
+// Whether the curfew keeps the pets in at that time: as the flap last told, else from the
+// curfew times. A flap using records only has one while the hub applies it.
 bool flap_in_curfew(const flap_t *f, flap_time_t t);
 void flap_curfew_window(const flap_t *f, uint16_t *lock_min, uint16_t *unlock_min);
 const char *flap_lock_name(int mode);               // "Unknown" for an invalid mode
@@ -265,7 +348,7 @@ int flap_lock_from_name(const char *name);          // -1 if not a mode name
 const char *flap_dir_name(int dir);
 const char *flap_location_name(int location);
 int flap_location_from_name(const char *name);      // "inside" or "outside", -1 for any other name
-// A pet exists when its slot (1..8) has a name or the flap has reported its location.
+// A pet exists when its slot (1..8) has a name, a chip number or a reported location.
 bool flap_pet_known(const flap_t *f, int slot);
 // The configured name, "Pet <slot>" without one, "unknown" for slot 0.
 void flap_pet_name(const flap_t *f, int slot, char *out, size_t len);

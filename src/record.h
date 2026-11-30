@@ -26,7 +26,8 @@
 #define REC_UNLOCKED     0x06
 #define REC_OUTDOOR      0x02
 #define REC_INDOOR       0x03     // as REC_KEEP_IN
-// a chip may presumably also take REC_KEEP_OUT and REC_LOCKED: never seen
+// a chip also takes REC_KEEP_OUT and REC_LOCKED: never seen from another hub, tried from
+// this one
 
 // the target of the settings of the flap itself, and the byte ending them
 extern const uint8_t REC_FLAP[REC_TARGET_LEN];

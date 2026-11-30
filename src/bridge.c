@@ -27,8 +27,9 @@
 
 static const char *TAG = "bridge";
 
-typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_FLIP, MSG_RENAME,
-               MSG_CHIP, MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION } msg_type_t;
+typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
+               MSG_CHIP, MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
+               MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CONNECTED, MSG_READ_CHIPS } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -43,6 +44,8 @@ static flap_state_t s_saved;                // copy of what is in NVS
 static esp_mqtt_client_handle_t s_mqtt;
 static volatile bool s_connected;
 static uint32_t s_announced;                // bit slot-1: discovery published for this pet
+static uint32_t s_access;                   // bit slot-1: with its access list
+static bool s_key_ready;                    // as last published
 
 static void announce_pet(int slot);
 
@@ -65,6 +68,7 @@ static flap_time_t flap_now(void)
         t.min = (uint8_t)tm.tm_min;
         t.sec = (uint8_t)tm.tm_sec;
         t.dst = tm.tm_isdst > 0;
+        t.utc = time(NULL);
     }
     return t;
 }
@@ -76,9 +80,17 @@ static int64_t now_ms(void)
 
 // ---- MQTT publishing ----
 
+// The messages waiting to be sent are held in the heap, which is small: in a burst, such as
+// the discovery of every entity, each one waits for the previous ones to leave.
+#define OUTBOX_MAX 6144
+
 static void publish_raw(const char *topic, const char *data, int qos, bool retain)
 {
-    if (s_mqtt && s_connected) esp_mqtt_client_enqueue(s_mqtt, topic, data, 0, qos, retain, true);
+    if (!s_mqtt || !s_connected) return;
+    for (int i = 0; i < 20 && esp_mqtt_client_get_outbox_size(s_mqtt) > OUTBOX_MAX; i++) {
+        vTaskDelay(pdMS_TO_TICKS(25));
+    }
+    esp_mqtt_client_enqueue(s_mqtt, topic, data, 0, qos, retain, true);
 }
 
 static void publish_sub(const char *subtopic, const char *data, bool retain)
@@ -133,6 +145,17 @@ static void push_pet(int slot)
     flap_pet_name(&s_flap, slot, name, sizeof name);
     snprintf(topic, sizeof topic, "pet/%d/name", slot);
     publish_sub(topic, name, true);
+    if (s_flap.st.records.key.valid) {
+        if (!(s_access & (1u << (slot - 1)))) announce_pet(slot);    // its list appears
+        // greyed out until the flap has told where it keeps the chip, and without its key
+        int access = flap_pet_access(&s_flap, slot);
+        if (access >= 0) {
+            snprintf(topic, sizeof topic, "pet/%d/access", slot);
+            publish_sub(topic, flap_access_name(access), true);
+        }
+        snprintf(topic, sizeof topic, "pet/%d/access/available", slot);
+        publish_sub(topic, access >= 0 && flap_command_key_ready(&s_flap) ? "online" : "offline", true);
+    }
     if (s_flap.st.location[slot - 1] == FLAP_LOC_UNKNOWN) return;
     snprintf(topic, sizeof topic, "pet/%d/state", slot);
     publish_sub(topic, flap_location_name(s_flap.st.location[slot - 1]), true);
@@ -217,11 +240,16 @@ static void push_passage(void)
 
 static void push_lock(void)
 {
-    publish_sub("lock_mode/state", flap_lock_name(s_flap.st.lock_mode), true);
+    publish_sub("lock_mode/state", flap_lock_name(flap_reported_lock(&s_flap)), true);
     cJSON *a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "friendly_name", "Cat flap lock mode");
     cJSON_AddStringToObject(a, "icon", "mdi:door-closed-lock");
     cJSON_AddStringToObject(a, "command_status", s_flap.cmd_status);
+    if (s_flap.st.records.key.valid) {
+        cJSON_AddBoolToObject(a, "command_key_ready", flap_command_key_ready(&s_flap));
+        // during the curfew of the hub, the mode the flap is in
+        cJSON_AddStringToObject(a, "flap_mode", flap_lock_name(s_flap.st.lock_mode));
+    }
     cJSON_AddItemToObject(a, "curfew_schedule", curfew_schedule_json());
     publish_json("lock_mode/attrs", a, true);
 }
@@ -258,6 +286,8 @@ static void push_curfew(void)
     fmt_hhmm(lo, lo_min);
     fmt_hhmm(hi, hi_min);
     bool locked = flap_in_curfew(&s_flap, now);
+    // a flap using records has no curfew unless the hub applies it
+    bool none = s_flap.st.records.key.valid && !s_flap.st.hub_curfew;
     publish_sub("curfew/state", locked ? "locked" : "open", true);
     cJSON *a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "friendly_name", "Cat flap curfew");
@@ -265,12 +295,13 @@ static void push_curfew(void)
     cJSON_AddStringToObject(a, "lock_time", lo);
     cJSON_AddStringToObject(a, "unlock_time", hi);
     if (locked) cJSON_AddStringToObject(a, "until", hi);
-    else cJSON_AddStringToObject(a, "locks_at", lo);
+    else if (!none) cJSON_AddStringToObject(a, "locks_at", lo);
     cJSON *schedule = curfew_schedule_json();
     cJSON *state = cJSON_GetObjectItem(schedule, "state");
     cJSON_AddStringToObject(a, "flap_curfew_state", state ? state->valuestring : "unknown");
     cJSON_Delete(schedule);
-    cJSON_AddStringToObject(a, "detail", locked ? "Keep in: pets can re-enter but not exit" : "Pets can come and go");
+    cJSON_AddStringToObject(a, "detail", locked ? "Keep in: pets can re-enter but not exit"
+                                         : none ? "No curfew" : "Pets can come and go");
     publish_json("curfew/attrs", a, true);
 }
 
@@ -319,9 +350,11 @@ static void publish_entity(const char *component, const char *object_id, cJSON *
         snprintf(url, sizeof url, "http://" IPSTR "/", IP2STR(&ip.ip));
         cJSON_AddStringToObject(dev, "configuration_url", url);
     }
-    add_topic(o, "availability_topic", "status");
-    cJSON_AddStringToObject(o, "payload_available", "online");
-    cJSON_AddStringToObject(o, "payload_not_available", "offline");
+    if (!cJSON_GetObjectItem(o, "availability")) {    // else the entity lists its own topics
+        add_topic(o, "availability_topic", "status");
+        cJSON_AddStringToObject(o, "payload_available", "online");
+        cJSON_AddStringToObject(o, "payload_not_available", "offline");
+    }
 
     char topic[TOPIC_LEN];
     snprintf(topic, sizeof topic, "%s/%s/%s/config", g_cfg.disc_prefix, component, object_id);
@@ -341,9 +374,10 @@ static void publish_sensor(const char *object_id, const char *base, cJSON *o)
     publish_entity("sensor", object_id, o);
 }
 
-// The entities of a pet: location sensor, manual flip button, name and location setting.
+// The entities of a pet: location sensor, name and location setting, and the access list
+// for a flap using records.
 static const struct { const char *component, *suffix; } PET_ENTITIES[] = {
-    { "sensor", "" }, { "button", "_flip" }, { "text", "_name" }, { "select", "_location" },
+    { "sensor", "" }, { "text", "_name" }, { "select", "_location" }, { "select", "_access" },
 };
 #define PET_ENTITY_COUNT (sizeof PET_ENTITIES / sizeof PET_ENTITIES[0])
 
@@ -361,12 +395,6 @@ static void announce_pet(int slot)
             snprintf(text, sizeof text, "pet/%d", slot);
             publish_sensor(object_id, text, entity(name, uid, eid, "mdi:cat"));
         } else if (i == 1) {
-            snprintf(text, sizeof text, "Flip %s", name);
-            cJSON *button = entity(text, uid, eid, "mdi:swap-horizontal");
-            snprintf(text, sizeof text, "pet/%d/flip", slot);
-            add_topic(button, "command_topic", text);
-            publish_entity(component, object_id, button);
-        } else if (i == 2) {
             snprintf(text, sizeof text, "Pet %d name", slot);
             cJSON *field = entity(text, uid, eid, "mdi:rename");
             cJSON_AddStringToObject(field, "entity_category", "config");
@@ -376,7 +404,7 @@ static void announce_pet(int slot)
             snprintf(text, sizeof text, "pet/%d/name/set", slot);
             add_topic(field, "command_topic", text);
             publish_entity(component, object_id, field);
-        } else {
+        } else if (i == 2) {
             snprintf(text, sizeof text, "%s location", name);
             cJSON *choice = entity(text, uid, eid, "mdi:home-map-marker");
             cJSON *options = cJSON_AddArrayToObject(choice, "options");
@@ -387,6 +415,28 @@ static void announce_pet(int slot)
             snprintf(text, sizeof text, "pet/%d/location/set", slot);
             add_topic(choice, "command_topic", text);
             publish_entity(component, object_id, choice);
+        } else if (s_flap.st.records.key.valid) {
+            s_access |= 1u << (slot - 1);
+            snprintf(text, sizeof text, "%s access", name);
+            cJSON *list = entity(text, uid, eid, "mdi:home-lock");
+            cJSON *options = cJSON_AddArrayToObject(list, "options");
+            for (int access = 0; access < FLAP_ACCESS_COUNT; access++) {
+                cJSON_AddItemToArray(options, cJSON_CreateString(flap_access_name(access)));
+            }
+            // available while the hub is online and can set the access of this pet
+            cJSON *availability = cJSON_AddArrayToObject(list, "availability");
+            cJSON *hub = cJSON_CreateObject(), *pet = cJSON_CreateObject();
+            add_topic(hub, "topic", "status");
+            snprintf(text, sizeof text, "pet/%d/access/available", slot);
+            add_topic(pet, "topic", text);
+            cJSON_AddItemToArray(availability, hub);
+            cJSON_AddItemToArray(availability, pet);
+            cJSON_AddStringToObject(list, "availability_mode", "all");
+            snprintf(text, sizeof text, "pet/%d/access", slot);
+            add_topic(list, "state_topic", text);
+            snprintf(text, sizeof text, "pet/%d/access/set", slot);
+            add_topic(list, "command_topic", text);
+            publish_entity(component, object_id, list);
         }
     }
 }
@@ -395,6 +445,7 @@ static void announce_pet(int slot)
 static void forget_pet(int slot)
 {
     s_announced &= ~(1u << (slot - 1));
+    s_access &= ~(1u << (slot - 1));
     for (size_t i = 0; i < PET_ENTITY_COUNT; i++) {
         char topic[TOPIC_LEN];
         snprintf(topic, sizeof topic, "%s/%s/sureflap_pet_%d%s/config", g_cfg.disc_prefix,
@@ -481,6 +532,11 @@ static void op_revoke_key(void *ctx)
     hub_clear_key();
 }
 
+static bool op_send_record(void *ctx, const uint8_t *frame, size_t n, bool background)
+{
+    return hub_queue_record(frame, n, background);
+}
+
 static void op_log(void *ctx, const char *msg)
 {
     ESP_LOGI(TAG, "%s", msg);
@@ -544,9 +600,7 @@ static bool load_state(flap_state_t *st)
     if (nvs_open(STATE_NS, NVS_READONLY, &h) != ESP_OK) return false;
     memset(st, 0, sizeof *st);
     size_t len = sizeof *st;
-    // a state saved before the chip key was added ends where it begins
-    bool ok = nvs_get_blob(h, STATE_KEY, st, &len) == ESP_OK &&
-              (len == sizeof *st || len == offsetof(flap_state_t, chip_key));
+    bool ok = nvs_get_blob(h, STATE_KEY, st, &len) == ESP_OK && flap_state_size_ok(len);
     nvs_close(h);
     return ok;
 }
@@ -566,6 +620,11 @@ static void post(msg_type_t type, const void *data, size_t len)
 void bridge_on_frame(const uint8_t *p, int n)
 {
     if (n > 0 && n <= 127) post(MSG_FRAME, p, (size_t)n);
+}
+
+void bridge_on_hub_frame(const uint8_t *p, int n)
+{
+    if (n > 0 && n <= 127) post(MSG_HUB_FRAME, p, (size_t)n);
 }
 
 void bridge_on_tx(bool acked)
@@ -613,6 +672,34 @@ void bridge_set_pet_location(int slot, int location)
     post(MSG_SET_LOCATION, data, sizeof data);
 }
 
+void bridge_set_lock(int mode)
+{
+    const uint8_t m = (uint8_t)mode;
+    post(MSG_SET_LOCK, &m, 1);
+}
+
+void bridge_set_curfew(bool on)
+{
+    const uint8_t value = on;
+    post(MSG_SET_CURFEW, &value, 1);
+}
+
+void bridge_on_connect(void)
+{
+    post(MSG_CONNECTED, NULL, 0);
+}
+
+void bridge_read_chips(void)
+{
+    post(MSG_READ_CHIPS, NULL, 0);
+}
+
+void bridge_set_pet_access(int slot, int access)
+{
+    const uint8_t data[2] = { (uint8_t)slot, (uint8_t)access };
+    post(MSG_SET_ACCESS, data, sizeof data);
+}
+
 static bool topic_is(const char *topic, int len, const char *prefix, const char *suffix)
 {
     char want[TOPIC_LEN];
@@ -641,13 +728,10 @@ static void on_mqtt_data(const esp_mqtt_event_handle_t e)
     if (topic_is(e->topic, e->topic_len, g_cfg.mqtt_prefix, "lock_mode/set")) {
         ESP_LOGI(TAG, "MQTT lock_mode/set -> %s", payload);
         int mode = flap_lock_from_name(payload);
-        if (mode >= 0) {
-            uint8_t m = (uint8_t)mode;
-            post(MSG_SET_LOCK, &m, 1);
-        }
+        if (mode >= 0) bridge_set_lock(mode);
         return;
     }
-    // <prefix>/pet/<slot>/flip, <prefix>/pet/<slot>/name/set and <prefix>/pet/<slot>/location/set
+    // <prefix>/pet/<slot>/name/set, .../location/set and .../access/set
     char head[TOPIC_LEN];
     int h = snprintf(head, sizeof head, "%s/pet/", g_cfg.mqtt_prefix);
     if (e->topic_len <= h + 1 || memcmp(e->topic, head, h) != 0) return;
@@ -656,15 +740,17 @@ static void on_mqtt_data(const esp_mqtt_event_handle_t e)
     const char *rest = e->topic + h + 1;
     int rest_len = e->topic_len - h - 1;
     uint8_t data[1 + sizeof payload] = { (uint8_t)slot };
-    if (rest_len == 5 && !memcmp(rest, "/flip", 5)) {
-        post(MSG_FLIP, data, 1);
-    } else if (rest_len == 9 && !memcmp(rest, "/name/set", 9)) {
+    if (rest_len == 9 && !memcmp(rest, "/name/set", 9)) {
         memcpy(data + 1, payload, n);
         post(MSG_RENAME, data, 1 + (size_t)n);
     } else if (rest_len == 13 && !memcmp(rest, "/location/set", 13)) {
         ESP_LOGI(TAG, "MQTT pet/%d/location/set -> %s", slot, payload);
         int location = flap_location_from_name(payload);
         if (location >= 0) bridge_set_pet_location(slot, location);
+    } else if (rest_len == 11 && !memcmp(rest, "/access/set", 11)) {
+        ESP_LOGI(TAG, "MQTT pet/%d/access/set -> %s", slot, payload);
+        int access = flap_access_from_name(payload);
+        if (access >= 0) bridge_set_pet_access(slot, access);
     }
 }
 
@@ -680,11 +766,11 @@ static void mqtt_event(void *arg, esp_event_base_t base, int32_t id, void *data)
         esp_mqtt_client_publish(e->client, topic, "online", 0, 1, true);
         snprintf(topic, sizeof topic, "%s/lock_mode/set", g_cfg.mqtt_prefix);
         esp_mqtt_client_subscribe(e->client, topic, 1);
-        snprintf(topic, sizeof topic, "%s/pet/+/flip", g_cfg.mqtt_prefix);
-        esp_mqtt_client_subscribe(e->client, topic, 1);
         snprintf(topic, sizeof topic, "%s/pet/+/name/set", g_cfg.mqtt_prefix);
         esp_mqtt_client_subscribe(e->client, topic, 1);
         snprintf(topic, sizeof topic, "%s/pet/+/location/set", g_cfg.mqtt_prefix);
+        esp_mqtt_client_subscribe(e->client, topic, 1);
+        snprintf(topic, sizeof topic, "%s/pet/+/access/set", g_cfg.mqtt_prefix);
         esp_mqtt_client_subscribe(e->client, topic, 1);
         snprintf(topic, sizeof topic, "%s/status", g_cfg.disc_prefix);
         esp_mqtt_client_subscribe(e->client, topic, 1);
@@ -755,6 +841,16 @@ static void bridge_task(void *arg)
             case MSG_FRAME:
                 flap_handle_frame(&s_flap, m.data, m.len, flap_now(), now_ms());
                 break;
+            case MSG_HUB_FRAME:
+                flap_hear_command(&s_flap, m.data, m.len, flap_now());
+                break;
+            case MSG_SET_ACCESS:
+                if (hub_listening()) {
+                    flap_refuse_access(&s_flap, m.data[0], m.data[1], "the hub is in listening mode");
+                } else {
+                    flap_request_access(&s_flap, m.data[0], m.data[1], now_ms());
+                }
+                break;
             case MSG_TX:
             case MSG_TX_ACK:
                 flap_command_progress(&s_flap, m.type == MSG_TX_ACK);
@@ -763,12 +859,24 @@ static void bridge_task(void *arg)
                 publish_discovery();
                 push_all();
                 break;
+            case MSG_CONNECTED:
+                flap_connected(&s_flap, now_ms());
+                break;
+            case MSG_READ_CHIPS:
+                if (hub_listening()) flap_refuse_chips(&s_flap, "the hub is in listening mode");
+                else flap_read_chips(&s_flap, now_ms());
+                break;
+            case MSG_SET_CURFEW:
+                if (hub_listening()) {
+                    flap_refuse_lock(&s_flap, m.data[0] ? FLAP_LOCK_CURFEW : FLAP_LOCK_UNLOCKED,
+                                     "the hub is in listening mode");
+                } else {
+                    flap_request_curfew(&s_flap, m.data[0], now_ms());
+                }
+                break;
             case MSG_SET_LOCK:
                 if (hub_listening()) flap_refuse_lock(&s_flap, m.data[0], "the hub is in listening mode");
                 else flap_request_lock(&s_flap, m.data[0], now_ms());
-                break;
-            case MSG_FLIP:
-                flap_flip_pet(&s_flap, m.data[0], flap_now());
                 break;
             case MSG_RENAME: {
                 char name[sizeof m.data];
@@ -810,6 +918,11 @@ static void bridge_task(void *arg)
             }
         }
         flap_tick(&s_flap, flap_now(), now_ms());
+        // the access lists of the pets follow the key of the session
+        if (flap_command_key_ready(&s_flap) != s_key_ready) {
+            s_key_ready = !s_key_ready;
+            push_all();
+        }
         int64_t us = esp_timer_get_time();
         bool time_ok = flap_now().valid;
         if ((time_ok && !had_time) || us - last_push >= REPUBLISH_US) {
@@ -846,6 +959,7 @@ void bridge_start(void)
         .command_failed = op_command_failed,
         .write_register = op_write_register,
         .revoke_key = op_revoke_key,
+        .send_record = op_send_record,
         .log = op_log,
     };
     static flap_state_t saved;

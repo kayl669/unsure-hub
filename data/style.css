@@ -276,6 +276,46 @@ table.pets input {
     cursor: default
 }
 
+.controls {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px;
+    margin-top: 10px
+}
+
+.btn.active {
+    background: var(--blue);
+    color: #fff
+}
+
+/* the table of the status page scrolls sideways on a narrow screen */
+.table-scroll {
+    overflow-x: auto
+}
+
+#pets td {
+    border-top: 1px solid var(--line);
+    padding: 7px 4px
+}
+
+.chip {
+    font-size: .8rem
+}
+
+#pets form {
+    display: flex;
+    align-items: center;
+    gap: 6px
+}
+
+.controls select,
+#pets select {
+    padding: 6px;
+    border: 1px solid var(--line);
+    border-radius: 9px
+}
+
 .btn-small {
     margin: 0;
     padding: 7px 11px;

@@ -13,19 +13,115 @@ const MQTT_TEXT = {
     not_configured: 'MQTT not configured'
 };
 
-function flapClockText(clock) {
+function flapClockText(clock, records) {
     if (clock.synced_at) return `synchronised at ${clock.synced_at}`;
     if (clock.key_proven) return 'synchronisation pending';
+    // such a flap does not send the reports the key of its clock is learnt from
+    if (records) return 'not set by the hub for a flap using records';
     return 'waiting for enough hourly clock reports (up to 9 hours)';
 }
 
-function petLine(pet) {
-    const line = document.createElement('p');
-    const name = document.createElement('strong');
-    name.textContent = `${pet.name} : `;
-    line.append(name, pet.location);
-    if (pet.chip) line.append(element('span', {className: 'muted'}, ` (chip ${pet.chip})`));
-    return line;
+function commandKeyText(key) {
+    if (!key) return 'none: needed by some flaps, see Listening mode';
+    if (key.ready) return `ready (session ${key.session})`;
+    return `of session ${key.session}, which the flap has left: capture it again`;
+}
+
+// Buttons telling where a pet is, when it did not use the flap.
+function positionForm(pet) {
+    const button = (name, label) => element('button', {type: 'submit', name, value: pet.slot,
+        className: 'btn btn-light btn-small' + (pet.location === name ? ' active' : '')}, label);
+    return element('form', {method: 'POST', action: '/location'},
+        button('inside', 'Inside'), button('outside', 'Outside'));
+}
+
+const ACCESS_NAMES = ['Unlocked', 'Indoor only', 'Keep Out', 'Locked'];
+
+// The list changing what a flap using records lets a pet do, showing its current access.
+function accessForm(pet, ready) {
+    const known = pet.access !== null;
+    const select = element('select', {name: 'access', required: true, disabled: !known || !ready},
+        ...ACCESS_NAMES.map(name => element('option', {selected: pet.access === name}, name)));
+    const button = element('button', {type: 'submit', name: 'pet', value: pet.slot, disabled: !known || !ready,
+        className: 'btn btn-light btn-small'}, 'Set');
+    button.dataset.pet = pet.name;
+    return element('form', {method: 'POST', action: '/command',
+        title: known ? '' : 'The flap has not told where it keeps this chip'}, select, button);
+}
+
+function petRow(pet, key) {
+    const cell = (...content) => element('td', {}, ...content);
+    const name = cell(element('strong', {}, pet.name));
+    if (pet.chip) name.append(element('div', {className: 'muted chip'}, `chip ${pet.chip}`));
+    const row = element('tr', {}, name, cell(pet.location), cell(positionForm(pet)));
+    if (key) row.append(cell(element('strong', {}, pet.access ?? 'unknown')), cell(accessForm(pet, key.ready)));
+    return row;
+}
+
+// One row per pet: its position and, for a flap using records, its access, each followed
+// by the controls changing it.
+function petTable(pets, key) {
+    const title = (text, colSpan = 1) => element('th', {colSpan}, text);
+    const titles = element('tr', {}, title('Pet'), title('Position', 2));
+    if (key) titles.append(title('Access', 2));
+    return element('table', {className: 'pets'}, element('thead', {}, titles),
+        element('tbody', {}, ...pets.map(pet => petRow(pet, key))));
+}
+
+let shownPets = '';
+
+// Rebuilt only on a change, so that a button is not replaced while being pressed.
+function showPets(s) {
+    const list = document.getElementById('pets');
+    const content = JSON.stringify([s.pets, s.command_key]);
+    if (content === shownPets || list.contains(document.activeElement)) return;
+    shownPets = content;
+    if (s.pets.length) list.replaceChildren(petTable(s.pets, s.command_key));
+    else list.textContent = 'No pet configured';
+}
+
+let shownLock;    // the mode of the flap last put in the lock list
+
+// The lock mode, and the list changing it.
+function showLock(s, ready) {
+    // during the curfew of the hub, the mode the flap is in too
+    setText('lock-mode', s.lock_mode === s.flap_mode ? s.lock_mode : `${s.lock_mode} (${s.flap_mode})`);
+    const form = document.getElementById('lock-controls');
+    const list = form.elements.lock;
+    // only on a change, so that a choice not yet sent is kept
+    if (s.flap_mode !== shownLock) {
+        shownLock = s.flap_mode;
+        list.value = shownLock;
+    }
+    list.disabled = !ready;
+    form.querySelector('button').disabled = !ready;
+}
+
+// The session of the flap, and the state of its register key where one is expected.
+function sessionText(session, records) {
+    if (!session) return 'waiting for the flap';
+    if (session.verified) return `${session.id} - key verified`;
+    return records ? session.id : `${session.id} - key not verified yet`;
+}
+
+// A flap using records only takes commands while the key of its session is known.
+function showControls(s) {
+    const ready = !s.command_key || s.command_key.ready;
+    showLock(s, ready);
+    const curfew = document.getElementById('curfew-button');
+    curfew.disabled = !ready && !s.curfew.enabled;
+    curfew.value = s.curfew.enabled ? 'off' : 'on';
+    curfew.textContent = s.curfew.enabled ? 'Disable curfew and unlock' : 'Enable curfew';
+    curfew.classList.toggle('active', s.curfew.enabled);
+    // the times of the configuration page are those the hub applies
+    const times = s.command_key ? ` (kept in ${s.curfew.times}, applied by the hub)` : '';
+    setText('curfew-state', (s.curfew.enabled ? 'on' : 'off') + times);
+    document.getElementById('access-note').hidden = !s.command_key;
+    // only a flap using records tells its chips
+    document.getElementById('chip-controls').hidden = !s.command_key;
+    const reading = s.chip_reading === 'reading';
+    document.getElementById('chips-button').disabled = !s.command_key?.ready || reading;
+    setText('chips-state', reading ? 'reading, a few minutes' : s.chip_reading ?? 'read when the flap connects');
 }
 
 function element(tag, attributes, ...children) {
@@ -111,6 +207,7 @@ function showPassages(s) {
 }
 
 let listening = false;
+let soon;    // the next refresh while a command is on its way
 
 function showListening(on) {
     const button = document.getElementById('listen-button');
@@ -128,17 +225,17 @@ function showStatus(s) {
     showListening(s.listening);
     setText('firmware', s.firmware);
     setText('time', s.time ?? 'waiting for NTP');
-    setText('session', s.session
-        ? `${s.session.id} - ${s.session.verified ? 'key verified' : 'key not verified yet'}`
-        : 'waiting for the flap');
-    setText('flap-clock', flapClockText(s.flap_clock));
-    setText('lock-mode', s.lock_mode);
+    setText('session', sessionText(s.session, s.command_key));
+    setText('flap-clock', flapClockText(s.flap_clock, s.command_key));
+    setText('command-key', commandKeyText(s.command_key));
     setText('command-status', s.command_status);
     setText('battery', s.battery ? `${s.battery.volts.toFixed(2)} V (${s.battery.pct} %)` : 'waiting');
     setText('last-event', s.last_event);
-    const pets = document.getElementById('pets');
-    if (s.pets.length) pets.replaceChildren(...s.pets.map(petLine));
-    else pets.textContent = 'No pet configured';
+    showPets(s);
+    showControls(s);
+    // a command is confirmed within seconds
+    clearTimeout(soon);
+    if (s.command_status.startsWith('sending')) soon = setTimeout(refreshStatus, 3000);
     showNewChips(s.new_chips);
     showPassages(s);
     showCalibration(s.calibration);
@@ -241,6 +338,20 @@ async function clearLog() {
 
 debug.addEventListener('toggle', refreshLog);
 document.getElementById('save-log').addEventListener('click', saveLog);
+document.getElementById('pets').addEventListener('submit', event => {
+    const select = event.target.elements.access;
+    if ((select?.value === 'Keep Out' || select?.value === 'Locked')
+        && !confirm(`${select.value} for ${event.submitter.dataset.pet}: it may be shut outside. Continue?`)) {
+        event.preventDefault();
+    }
+});
+document.getElementById('lock-controls').addEventListener('submit', event => {
+    const mode = event.target.elements.lock.value;
+    if ((mode === 'Locked' || mode === 'Keep Out')
+        && !confirm(`${mode}: pets outside will not be able to come in. Continue?`)) {
+        event.preventDefault();
+    }
+});
 document.getElementById('clear-log').addEventListener('click', clearLog);
 document.getElementById('listen').addEventListener('submit', event => {
     if (listening && !confirm('Is the other hub unplugged? This one will answer the flap again.')) {
