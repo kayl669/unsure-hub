@@ -133,11 +133,11 @@ The records are encrypted with the session keystream, so the same chip or direct
 * a microchip number of 15 digits (3 digit country code, 12 digit number) is the 48-bit value `country × 2^38 + number`, little endian. For example `004000000000001` is `01 00 00 00 00 01`;
 * the tag seen with another type is 5 bytes, written as 10 hexadecimal digits, followed by a zero.
 
-This was checked against the numbers of two cats and of one tag. The hub finds the key by itself: it looks for the received value which, taken as "no chip", turns others into configured numbers. Without them, it needs two others becoming microchip numbers of the home country or of a manufacturer (codes 900 to 998), none more frequent than that value, or a single one much less frequent. A wrong value could otherwise produce numbers that look valid.
+This was checked against the numbers of two cats and of one tag. The hub finds the key by itself. With the [command key](#records), which reads the direction of the first record, a first record whose direction ends in `02` has no chip, and gives the key of its position at once. The second record of a report, which that key does not reach, has been one without a chip in every report so far: its chip bytes are taken as the key of its position once they are the same after two different pets went through. Without the command key the hub looks for the received value which, taken as "no chip", turns others into configured numbers. Without them, it needs two others becoming microchip numbers of the home country or of a manufacturer (codes 900 to 998), none more frequent than that value, or a single one much less frequent. A wrong value could otherwise produce numbers that look valid.
 
-**Direction.** The hub does not decrypt it: the user tells for one passage per record position whether the pet went out or came in, on the status page.
+**Direction.** The [command key](#records) decrypts it in the first record. For the others, and without that key, the user tells for one passage per record position whether the pet went out or came in, on the status page.
 
-Limits seen so far: a pet looking through the flap can give the same bytes as a pet going out; a chip moved by hand does not always behave like a pet.
+Limits seen so far: without the key, a pet looking through the flap can give the same bytes as a pet going out; a chip moved by hand does not always behave like a pet.
 
 ---
 
@@ -148,7 +148,7 @@ Limits seen so far: a pet looking through the flap can give the same bytes as a 
 Worked out from one flap and its official hub over one afternoon (`src/record.c`). Long reports are lists of records; offsets below are those of the application payload (byte 0 = `0x01`), and every byte from 4 on is XORed with the keystream of the session, the same in both directions.
 
 * Byte 4 is the length (`L - 2`), byte 5 is the same in every frame of a session.
-* The XOR of the plain bytes `4..L-1`, byte 5 left out, is `0xb9`.
+* The XOR of the plain bytes `4..L-1`, byte 5 left out, is `0xb9` in a command of the hub and `0xbe` in a report of the flap.
 * A command of the hub gives the first byte of the session XORed with `0x07`.
 
 **Report of the flap:** from byte 6, records `[length of what follows][type][0][number, 2 bytes LE][time, 4 bytes][data]`.
@@ -159,6 +159,7 @@ Worked out from one flap and its official hub over one afternoon (`src/record.c`
 |---|---|---|
 | `0x00` | acknowledgement (length 11) | type of the acknowledged record, two zeros; the number is that of this record |
 | `0x01` | request, a command of the hub only | `11 00 ff` asks for the chips of the flap, see below |
+| `0x0c` | battery (length 24) | voltage in mV, 4 bytes LE, at offsets 15..18 of a report starting with it; the rest is not understood |
 | `0x0d` | state of the flap (length 30), sent after a change of the lock | one of its bytes follows the lock mode |
 | `0x11` | setting (length 18) | target (7 bytes), value, place, end |
 | `0x13` | passage (length 30) | see [long reports](#long-reports) |
@@ -170,7 +171,9 @@ The time is that of the long reports (year, month, day, hour, minute, second), i
 | lock of the flap | `00 00 00 00 00 00 07` | `0x03` Keep In, `0x04` Locked, `0x05` Keep Out, `0x06` Unlocked | `0` | `2` |
 | access of a pet | chip number (6 bytes) and type (`1` microchip, `3` other tag) | `0x02` outdoor, `0x03` indoor only, `0x05` keep out, `0x04` locked (the last two never seen from another hub: sent by this firmware and checked at the flap) | the chip's, in the memory of the flap | `0` |
 
-The record types and these values agree with the `0x11` and `0x13` messages decoded by [PetHubLocal](https://github.com/plambrechtsen/pethublocal), which also gives `0x04` (not captured here), a curfew record `0x12` with four lock and unlock times (not used: the key does not reach that far), and the direction of a passage, in its bytes at offsets 23..24.
+The record types and these values agree with the `0x0c`, `0x11` and `0x13` messages decoded by [PetHubLocal](https://github.com/plambrechtsen/pethublocal), which also gives `0x04` (not captured here) and a curfew record `0x12` with four lock and unlock times (not used: the key does not reach that far).
+
+**Direction of a passage:** offsets 23..24 of a report starting with it, `00 00` going out and `01 01` coming in, as PetHubLocal gives them. With a pet's chip, `02 00` was seen when it looked through the flap or could not go out (locked), and `02 01` when it could not come in (kept out); records without a chip end in `02`.
 
 A flap answers a setting with a report starting with the same record, its last byte `0`, followed by acknowledgements. The official hub then acknowledged the setting and state records; the flap did not repeat them when this was left out.
 

@@ -23,6 +23,7 @@ _Static_assert(offsetof(flap_state_t, records) == offsetof(flap_state_t, chip_ke
 _Static_assert(offsetof(flap_state_t, hub_curfew) ==
                offsetof(flap_state_t, records) + sizeof((flap_state_t){ 0 }.records),
                "the stored state changed");
+_Static_assert(sizeof(flap_state_t) == offsetof(flap_state_t, hub_curfew) + 4, "the stored state changed");
 
 static const char *LOCK_NAMES[FLAP_LOCK_COUNT] = { "Unlocked", "Keep In", "Keep Out", "Locked", "Curfew" };
 
@@ -73,7 +74,8 @@ const char *flap_dir_name(int dir)
     case FLAP_DIR_IN:        return "in";
     case FLAP_DIR_OUT:       return "out";
     case FLAP_DIR_TRIED_OUT: return "tried to go out";
-    default:                 return "looked in";
+    case FLAP_DIR_LOOKED_IN: return "looked in";
+    default:                 return "did not go through";
     }
 }
 
@@ -107,7 +109,7 @@ void flap_pet_name(const flap_t *f, int slot, char *out, size_t len)
     else snprintf(out, len, "Pet %d", slot);
 }
 
-// Forgets a pet: its name, chip number and location, and the chip values named after it.
+// Forgets a pet: its name, chip number and location.
 static void erase_pet(flap_t *f, int slot)
 {
     memset(f->cfg.pets[slot - 1], 0, FLAP_NAME_LEN);
@@ -115,9 +117,6 @@ static void erase_pet(flap_t *f, int slot)
     memset(f->cfg.numbers[slot - 1], 0, FLAP_CHIP_LEN);
     f->st.location[slot - 1] = FLAP_LOC_UNKNOWN;
     f->st.since[slot - 1][0] = '\0';
-    for (int i = 0; i < FLAP_MAX_CHIPS; i++) {
-        if (f->st.calib.chips[i].slot == slot) f->st.calib.chips[i].slot = 0;
-    }
     if (f->pending_pet == slot) f->pending_pet = 0;    // its access is no longer followed
     f->dirty = true;
 }
@@ -163,8 +162,8 @@ void flap_format_event(const flap_t *f, const flap_event_t *ev, char *out, size_
 {
     char base[64];
     if (ev->slot == 0) {
-        static const char *anon[] = { "A pet came in", "A pet went out", "A pet tried to go out", "A pet looked in" };
-        snprintf(base, sizeof base, "%s", anon[ev->dir & 3]);
+        snprintf(base, sizeof base, "A pet %s",
+                 ev->dir == FLAP_DIR_IN ? "came in" : ev->dir == FLAP_DIR_OUT ? "went out" : flap_dir_name(ev->dir));
     } else {
         char pet[FLAP_NAME_LEN];
         flap_pet_name(f, ev->slot, pet, sizeof pet);
@@ -174,18 +173,20 @@ void flap_format_event(const flap_t *f, const flap_event_t *ev, char *out, size_
     else snprintf(out, len, "%s", base);
 }
 
-double flap_battery_volts(uint8_t adc)
+double flap_battery_volts(const flap_t *f)
 {
-    // V = 2.1075 + adc * 0.0225, correctly rounded to 2 decimals
+    // a flap using records gives millivolts, another one V = 2.1075 + adc * 0.0225
+    double volts = f->st.battery_mv ? f->st.battery_mv / 1000.0 : 2.1075 + f->st.battery.adc * 0.0225;
+    // correctly rounded to 2 decimals
     char text[16];
-    snprintf(text, sizeof text, "%.2f", 2.1075 + adc * 0.0225);
+    snprintf(text, sizeof text, "%.2f", volts);
     return strtod(text, NULL);
 }
 
-int flap_battery_pct(uint8_t adc)
+int flap_battery_pct(const flap_t *f)
 {
     // 4.4 V = 0 %, 6.0 V = 100 %
-    double pct = nearbyint((flap_battery_volts(adc) - 4.4) / 1.6 * 100.0);
+    double pct = nearbyint((flap_battery_volts(f) - 4.4) / 1.6 * 100.0);
     return pct < 0 ? 0 : pct > 100 ? 100 : (int)pct;
 }
 
@@ -1379,11 +1380,13 @@ bool flap_set_pet_location(flap_t *f, int slot, int location, flap_time_t t)
     return true;
 }
 
-static void emit_pet(flap_t *f, flap_time_t t, flap_dir_t dir, int slot, const char *flap_time)
+// read: the flap told the direction itself (command key), so the lock mode and the curfew
+// do not question it.
+static void emit_pet(flap_t *f, flap_time_t t, flap_dir_t dir, int slot, const char *flap_time, bool read)
 {
     bool inferred = false;
     int lock = f->st.lock_mode;
-    if (dir == FLAP_DIR_OUT && flap_in_curfew(f, t) &&
+    if (!read && dir == FLAP_DIR_OUT && flap_in_curfew(f, t) &&
         (lock == FLAP_LOCK_CURFEW || lock == FLAP_LOCK_KEEP_IN || lock == FLAP_LOCK_LOCKED)) {
         dir = FLAP_DIR_TRIED_OUT;
     }
@@ -1429,16 +1432,6 @@ static bool is_long_report(size_t n)
     return n >= LONG_HEADER + LONG_RECORD + 1 && (n - LONG_HEADER - 1) % LONG_RECORD == 0;
 }
 
-static const flap_chip_t *find_chip(const flap_t *f, const flap_passage_t *p)
-{
-    if (memcmp(f->st.calib.hdr, p->hdr, 2)) return NULL;
-    for (int i = 0; i < FLAP_MAX_CHIPS; i++) {
-        const flap_chip_t *c = &f->st.calib.chips[i];
-        if (c->slot && c->pos == p->pos && !memcmp(c->chip, p->chip, FLAP_CHIP_LEN)) return c;
-    }
-    return NULL;
-}
-
 static bool is_blank(const uint8_t number[FLAP_CHIP_LEN])
 {
     static const uint8_t none[FLAP_CHIP_LEN];
@@ -1464,17 +1457,13 @@ bool flap_passage_number(const flap_t *f, const flap_passage_t *p, uint8_t numbe
 int flap_passage_slot(const flap_t *f, const flap_passage_t *p)
 {
     uint8_t number[FLAP_CHIP_LEN];
-    if (flap_passage_number(f, p, number)) {
-        if (is_blank(number)) return FLAP_NOT_A_PET;
-        int slot = slot_of_number(f, number);
-        if (slot) return slot;
-    }
-    const flap_chip_t *c = find_chip(f, p);
-    return c ? c->slot : 0;
+    if (!flap_passage_number(f, p, number)) return 0;
+    return is_blank(number) ? FLAP_NOT_A_PET : slot_of_number(f, number);
 }
 
 int flap_passage_dir(const flap_t *f, const flap_passage_t *p)
 {
+    if (p->dir_read) return p->dir;
     const flap_calib_t *c = &f->st.calib;
     if (memcmp(c->hdr, p->hdr, 2) || !(c->out_known & BIT_(p->pos))) return -1;
     const uint8_t *out = c->out[p->pos];
@@ -1509,7 +1498,7 @@ static flap_calib_t *calib_for(flap_t *f, const flap_passage_t *p)
     return c;
 }
 
-// Gives a chip number to a pet slot (0: to none) and takes it away from any other.
+// Gives a chip number to a pet slot and takes it away from any other.
 static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN])
 {
     for (int i = 0; i < FLAP_MAX_PETS; i++) {
@@ -1518,55 +1507,18 @@ static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN])
             memset(f->cfg.numbers[i], 0, FLAP_CHIP_LEN);
         }
     }
-    if (slot) {
-        memcpy(f->cfg.numbers[slot - 1], number, FLAP_CHIP_LEN);
-        f->cfg.numbered |= (uint8_t)BIT_(slot - 1);
-    }
+    memcpy(f->cfg.numbers[slot - 1], number, FLAP_CHIP_LEN);
+    f->cfg.numbered |= (uint8_t)BIT_(slot - 1);
     f->cfg_dirty = true;
-}
-
-bool flap_assign_chip(flap_t *f, uint32_t id, int slot)
-{
-    const flap_passage_t *p = passage_by_id(f, id);
-    if (!p || slot < 0 || slot > FLAP_NOT_A_PET) return false;
-    uint8_t number[FLAP_CHIP_LEN];
-    if (flap_passage_number(f, p, number) && !is_blank(number)) {
-        if (is_pet(slot)) {
-            // the number goes with the pet; a value named by hand is no longer needed
-            set_number(f, slot, number);
-            flap_chip_t *named = (flap_chip_t *)find_chip(f, p);
-            if (named) {
-                named->slot = 0;
-                f->dirty = true;
-            }
-            char text[FLAP_CHIP_TEXT], pet[FLAP_NAME_LEN];
-            flap_format_chip(number, text);
-            flap_pet_name(f, slot, pet, sizeof pet);
-            flog(f, "Chip %s is now '%s'", text, pet);
-            return true;
-        }
-        if (slot_of_number(f, number)) set_number(f, 0, number);
-    }
-    flap_calib_t *c = calib_for(f, p);
-    flap_chip_t *entry = (flap_chip_t *)find_chip(f, p);
-    for (int i = 0; i < FLAP_MAX_CHIPS && !entry && slot; i++) {
-        if (!c->chips[i].slot) entry = &c->chips[i];
-    }
-    if (!entry) return !slot;     // nothing to forget, or no room left
-    entry->slot = (uint8_t)slot;
-    entry->pos = p->pos;
-    memcpy(entry->chip, p->chip, FLAP_CHIP_LEN);
-    char pet[FLAP_NAME_LEN] = "not a pet";
-    if (slot != FLAP_NOT_A_PET) flap_pet_name(f, slot, pet, sizeof pet);    // 0 = "unknown"
-    flog(f, "Chip of passage %u is now '%s'", (unsigned)id, pet);
-    return true;
 }
 
 bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir)
 {
     const flap_passage_t *p = passage_by_id(f, id);
     // other records have direction bytes that mean nothing: they must not calibrate
-    if (!p || !is_pet(flap_passage_slot(f, p)) || (dir != FLAP_DIR_IN && dir != FLAP_DIR_OUT)) return false;
+    if (!p || p->dir_read || !is_pet(flap_passage_slot(f, p)) || (dir != FLAP_DIR_IN && dir != FLAP_DIR_OUT)) {
+        return false;
+    }
     flap_calib_t *c = calib_for(f, p);
     uint8_t flip = dir == FLAP_DIR_IN;
     c->out[p->pos][0] = p->code[0] ^ flip;
@@ -1582,8 +1534,9 @@ void flap_reset_calibration(flap_t *f)
     memset(&f->st.calib, 0, sizeof f->st.calib);
     memset(&f->st.chip_key, 0, sizeof f->st.chip_key);
     memset(f->seen, 0, sizeof f->seen);
+    memset(&f->pair, 0, sizeof f->pair);
     f->dirty = true;
-    flog(f, "Chip names and directions forgotten");
+    flog(f, "Directions and chip keys forgotten");
 }
 
 // Remembers the chip values of the session, to find the key of their position.
@@ -1667,9 +1620,28 @@ static const flap_seen_t *discover_blank(const flap_t *f, unsigned pos)
     return best;
 }
 
+// Sets the key of the chip bytes of a position, forgetting those of another session.
+// Returns true if it has just changed.
+static bool set_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos, const uint8_t key[FLAP_CHIP_LEN])
+{
+    flap_chip_key_t *k = &f->st.chip_key;
+    if (memcmp(k->hdr, hdr, 2)) {
+        k->known = 0;
+        memcpy(k->hdr, hdr, 2);
+    } else if ((k->known & BIT_(pos)) && !memcmp(k->key[pos], key, FLAP_CHIP_LEN)) {
+        return false;
+    }
+    memcpy(k->key[pos], key, FLAP_CHIP_LEN);
+    k->known |= BIT_(pos);
+    f->dirty = true;
+    flog(f, "Chip numbers of record %u can now be read", pos + 1u);
+    return true;
+}
+
 // Without a chip the flap sends an empty number, so those bytes are the key of the
-// position. That value is recognised because it turns others into configured numbers.
-// Returns true if the key of the position has just changed.
+// position. Where the command key cannot tell such a record, that value is recognised
+// because it turns others into configured numbers. Returns true if the key of the position
+// has just changed.
 static bool learn_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos)
 {
     const flap_seen_t *best = NULL;
@@ -1685,9 +1657,8 @@ static bool learn_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos)
             best_score = score;
         }
     }
-    flap_chip_key_t *k = &f->st.chip_key;
-    bool same_session = !memcmp(k->hdr, hdr, 2);
-    bool known = same_session && (k->known & BIT_(pos));
+    const flap_chip_key_t *k = &f->st.chip_key;
+    bool known = !memcmp(k->hdr, hdr, 2) && (k->known & BIT_(pos));
     if (!best) {
         // no configured number appears: look for the value that makes the others look like chips
         if (known || !(best = discover_blank(f, pos))) return false;
@@ -1701,15 +1672,21 @@ static bool learn_chip_key(flap_t *f, const uint8_t *hdr, unsigned pos)
         }
         if (best_score < score || (best_score == score && best->count <= count)) return false;
     }
-    if (!same_session) {
-        k->known = 0;
-        memcpy(k->hdr, hdr, 2);
-    }
-    memcpy(k->key[pos], best->chip, FLAP_CHIP_LEN);
-    k->known |= BIT_(pos);
-    f->dirty = true;
-    flog(f, "Chip numbers of record %u can now be read", pos + 1u);
-    return true;
+    return set_chip_key(f, hdr, pos, best->chip);
+}
+
+// The command key does not reach a second record. One which is the same after two different
+// pets went through has no chip: it is a detection following the passage, so its chip bytes
+// are the key of its position. Returns true if that key has just changed.
+static bool learn_second_key(flap_t *f, const flap_passage_t *p, const uint8_t *first_chip, int first_way)
+{
+    if (first_way != REC_WENT_OUT && first_way != REC_CAME_IN) return false;
+    bool blank = !memcmp(f->pair.hdr, p->hdr, 2) && !memcmp(f->pair.second, p->chip, FLAP_CHIP_LEN) &&
+                 memcmp(f->pair.first, first_chip, FLAP_CHIP_LEN);
+    memcpy(f->pair.hdr, p->hdr, 2);
+    memcpy(f->pair.first, first_chip, FLAP_CHIP_LEN);
+    memcpy(f->pair.second, p->chip, FLAP_CHIP_LEN);
+    return blank && set_chip_key(f, p->hdr, p->pos, p->chip);
 }
 
 int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max)
@@ -1725,11 +1702,6 @@ int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max)
             uint8_t number[FLAP_CHIP_LEN];
             for (int j = 0; j < FLAP_CHIP_LEN; j++) number[j] = v->chip[j] ^ k->key[pos][j];
             if (is_blank(number) || slot_of_number(f, number)) continue;
-            flap_passage_t as_received = { .pos = (uint8_t)pos };
-            memcpy(as_received.hdr, k->hdr, 2);
-            memcpy(as_received.chip, v->chip, FLAP_CHIP_LEN);
-            const flap_chip_t *named = find_chip(f, &as_received);
-            if (named && named->slot == FLAP_NOT_A_PET) continue;
             bool listed = false;
             for (int j = 0; j < count; j++) listed = listed || !memcmp(out[j], number, FLAP_CHIP_LEN);
             if (!listed) memcpy(out[count++], number, FLAP_CHIP_LEN);
@@ -1753,13 +1725,15 @@ int flap_add_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], const char *nam
     return slot;
 }
 
-// Moves the pet of a passage, once, if its chip and direction are known.
+// Moves the pet of a passage, once, if its chip and direction are known. A direction which
+// is read and is neither in nor out leaves it where it was, and the event tells it.
 static void apply_passage(flap_t *f, flap_passage_t *p, flap_time_t t)
 {
     int slot = flap_passage_slot(f, p), dir = flap_passage_dir(f, p);
+    if (p->dir_read && dir < 0) dir = FLAP_DIR_NOT_THROUGH;
     if (p->applied || !is_pet(slot) || dir < 0) return;
     p->applied = true;
-    emit_pet(f, t, (flap_dir_t)dir, slot, "");
+    emit_pet(f, t, (flap_dir_t)dir, slot, "", p->dir_read);
 }
 
 // The flap repeats a report until it is satisfied: a record counts once.
@@ -1777,6 +1751,8 @@ static bool passage_seen(const flap_t *f, const uint8_t *hdr, unsigned pos, cons
 static void handle_long_report(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
 {
     size_t records = (n - LONG_HEADER - 1) / LONG_RECORD;
+    // the command key reaches the direction of the first record only
+    int first_way = rec_read_direction(&f->st.records.key, b, n);
     for (unsigned pos = 0; pos < records && pos < FLAP_LONG_RECORDS; pos++) {
         const uint8_t *r = b + LONG_HEADER + LONG_RECORD * pos;
         if (passage_seen(f, b + 2, pos, r + 3)) continue;
@@ -1789,8 +1765,21 @@ static void handle_long_report(flap_t *f, const uint8_t *b, size_t n, flap_time_
         memcpy(p->code, r + 17, sizeof p->code);
         memcpy(p->chip, r + 19, FLAP_CHIP_LEN);
         format_time(p->time, t);
+        int way = pos ? -1 : first_way;
+        p->dir_read = way >= 0;
+        p->dir = way == REC_WENT_OUT ? FLAP_DIR_OUT : way == REC_CAME_IN ? FLAP_DIR_IN : -1;
         note_chip(f, p);
-        if (learn_chip_key(f, p->hdr, pos)) {
+        // With the command key, only what is read tells a record without a chip, as
+        // comparing values may take a pet passing often for it
+        bool learnt;
+        if (first_way < 0) {
+            learnt = learn_chip_key(f, p->hdr, pos);
+        } else if (!pos) {
+            learnt = (way & 0xff) == REC_NO_CHIP && set_chip_key(f, p->hdr, pos, p->chip);
+        } else {
+            learnt = learn_second_key(f, p, b + LONG_HEADER + 19, first_way);
+        }
+        if (learnt) {
             // the passages received just before the key was found, oldest first
             for (uint32_t age = FLAP_PASSAGES - 1; age > 0; age--) {
                 if (p->id <= age) continue;
@@ -1829,6 +1818,23 @@ static bool is_duplicate(flap_t *f, const uint8_t *p, size_t n, int64_t now_ms)
     return false;
 }
 
+// True if the report gives the battery of a flap using records.
+static bool hear_battery(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms)
+{
+    uint16_t millivolts;
+    if (!rec_read_battery(&f->st.records.key, b, n, &millivolts)) return false;
+    if (is_duplicate(f, b + 4, n - 4, now_ms)) return true;
+    f->st.battery.valid = true;
+    f->st.battery.adc = 0;
+    f->st.battery_mv = millivolts;
+    f->st.battery.clock[0] = '\0';
+    format_time(f->st.battery.time, t);
+    f->dirty = true;
+    flog(f, "BATTERY %.2fV (%d%%)", flap_battery_volts(f), flap_battery_pct(f));
+    publish(f, FLAP_PUB_BATTERY, 0);
+    return true;
+}
+
 void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int64_t now_ms)
 {
     if (n < 12 || n > 127 || b[0] != 0x01) return;
@@ -1836,6 +1842,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
     if (list_report(f, b, n, now_ms)) return;
     if (hear_bare_ack(f, b, n)) return;
     if (hear_report(f, b, n, t)) return;    // a setting, not passages
+    if (hear_battery(f, b, n, t, now_ms)) return;
     if (is_long_report(n)) {
         // with the command key, other records are told apart from passages
         int type = rec_report_type(&f->st.records.key, b, n);
@@ -1889,11 +1896,12 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         unsigned mn = has_k(s, 12) ? (unsigned)((b[12] ^ k[12]) & 0x7F) : 0;
         f->st.battery.valid = true;
         f->st.battery.adc = adc;
+        f->st.battery_mv = 0;
         if (hr < 24 && mn < 60) snprintf(f->st.battery.clock, sizeof f->st.battery.clock, "%02u:%02u", hr, mn);
         else f->st.battery.clock[0] = '\0';
         format_time(f->st.battery.time, t);
         f->dirty = true;
-        flog(f, "BATTERY %.2fV (%d%%, adc=%u) clock=%s", flap_battery_volts(adc), flap_battery_pct(adc),
+        flog(f, "BATTERY %.2fV (%d%%, adc=%u) clock=%s", flap_battery_volts(f), flap_battery_pct(f),
              adc, f->st.battery.clock);
         if (rlen == 5 && n >= 16 && has_k(s, 13)) {
             int code = b[13] ^ k[13];
@@ -1953,7 +1961,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
                 else dir = FLAP_DIR_OUT;
             }
         }
-        emit_pet(f, t, dir, (int)slot, f->last24_time[0] ? f->last24_time : "??:??");
+        emit_pet(f, t, dir, (int)slot, f->last24_time[0] ? f->last24_time : "??:??", false);
         return;
     }
 
@@ -1964,7 +1972,7 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
             char ft[6];
             if (mn < 60) snprintf(ft, sizeof ft, "%02u:%02u", hr, mn);
             else snprintf(ft, sizeof ft, "%02u:??", hr);
-            emit_pet(f, t, FLAP_DIR_OUT, 0, ft);
+            emit_pet(f, t, FLAP_DIR_OUT, 0, ft, false);
         }
     }
 }

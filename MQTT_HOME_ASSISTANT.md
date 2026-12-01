@@ -47,7 +47,7 @@ Each `state` topic holds a plain value, and the matching `attrs` topic a JSON ob
 |---|---|---|
 | `lock_mode` | `Unlocked`, `Keep In`, `Keep Out`, `Locked` or `Curfew` (`Unknown` before the first report) | `command_status`, `curfew_schedule`, `command_key_ready` and `flap_mode` (flaps using records) |
 | `curfew` | `locked` / `open` | `lock_time`, `unlock_time`, `until` or `locks_at` (neither without a curfew, for a flap using records), `flap_curfew_state`, `detail` |
-| `battery` | voltage in V | `battery_pct`, `adc`, `flap_clock`, `updated` |
+| `battery` | voltage in V | `battery_pct`, `updated`, and `adc`, `flap_clock` (register-based flaps) |
 | `last_event` | text such as `Luna in · 18:22` | `pet`, `slot`, `direction`, `flap_time`, `inferred`, `time` |
 | `pet/<slot>` | `inside` / `outside` | `slot`, `since`, `inferred` |
 
@@ -59,15 +59,15 @@ Each `state` topic holds a plain value, and the matching `attrs` topic a JSON ob
 {"pet":"Luna","slot":1,"direction":"in","flap_time":"18:22","inferred":false,"time":"18:22:47"}
 ```
 
-`direction` is `in`, `out`, `tried to go out` or `looked in`.
+`direction` is `in`, `out`, `tried to go out` or `looked in`. A flap [using records](README.md#command-key) also reports a pet which `did not go through`, from either side.
 
-`<prefix>/passage` follows the list of the status page, for the flaps sending [long reports](README.md#passages): every line is published, whether it is named or not:
+`<prefix>/passage` follows the list of the status page, for the flaps sending [long reports](README.md#passages): every line is published, whether its chip is that of a pet or not:
 
 ```json
-{"id":12,"time":"18:22:47","record":1,"chip":"0123456789ab","code":"d15d","slot":1,"pet":"Luna","direction":"in","ignored":false,"chip_number":"250268500000001"}
+{"id":12,"time":"18:22:47","record":1,"chip":"0123456789ab","code":"d15d","slot":1,"pet":"Luna","direction":"in","direction_read":true,"ignored":false,"chip_number":"250268500000001"}
 ```
 
-`slot` is `0`, and `pet`, `direction` or `chip_number` are `null`, while they are unknown; a record without a chip, or marked as not a pet, has `ignored` set. The first passage after a pairing is published before the chip can be read. Filter on `pet` and `direction` in your automations.
+`slot` is `0`, and `pet`, `direction` or `chip_number` are `null`, while they are unknown; a record without a chip has `ignored` set. `direction_read` tells that the [command key](README.md#command-key) gave the direction: a `null` one then means that the pet did not go through. The first passage after a pairing is published before the chip can be read. Filter on `pet` and `direction` in your automations.
 
 `<prefix>/command_failed` gives the `target` (a lock mode, a pet and its access, or `curfew times`), the `reason`, the `actual_lock_mode` and the `time`.
 

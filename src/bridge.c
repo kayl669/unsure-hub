@@ -28,7 +28,7 @@
 static const char *TAG = "bridge";
 
 typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
-               MSG_CHIP, MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
+               MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
                MSG_READ_CHIPS } msg_type_t;
 
@@ -223,6 +223,7 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     cJSON_AddNumberToObject(o, "slot", slot);
     add_opt_str(o, "pet", name);
     add_opt_str(o, "direction", dir < 0 ? NULL : flap_dir_name(dir));
+    cJSON_AddBoolToObject(o, "direction_read", p->dir_read);
     cJSON_AddBoolToObject(o, "ignored", ignored);
     uint8_t number[FLAP_CHIP_LEN];
     char text[FLAP_CHIP_TEXT] = "";
@@ -232,7 +233,7 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     return o;
 }
 
-// Every record, named or not; not retained, as it is an occurrence rather than a state.
+// Every record, of a pet or not; not retained, as it is an occurrence rather than a state.
 static void push_passage(void)
 {
     const flap_passage_t *p = &s_flap.passages[(s_flap.passage_id - 1) % FLAP_PASSAGES];
@@ -258,10 +259,9 @@ static void push_lock(void)
 static void push_battery(void)
 {
     if (!s_flap.st.battery.valid) return;
-    uint8_t adc = s_flap.st.battery.adc;
-    int pct = flap_battery_pct(adc);
+    int pct = flap_battery_pct(&s_flap);
     char volts[8];
-    snprintf(volts, sizeof volts, "%.2f", flap_battery_volts(adc));
+    snprintf(volts, sizeof volts, "%.2f", flap_battery_volts(&s_flap));
     publish_sub("battery/state", volts, true);
     cJSON *a = cJSON_CreateObject();
     cJSON_AddStringToObject(a, "friendly_name", "Cat flap battery");
@@ -270,7 +270,8 @@ static void push_battery(void)
     cJSON_AddStringToObject(a, "state_class", "measurement");
     cJSON_AddStringToObject(a, "icon", pct > 25 ? "mdi:battery" : "mdi:battery-alert");
     cJSON_AddNumberToObject(a, "battery_pct", pct);
-    cJSON_AddNumberToObject(a, "adc", adc);
+    // the raw reading of a register-based flap
+    if (!s_flap.st.battery_mv) cJSON_AddNumberToObject(a, "adc", s_flap.st.battery.adc);
     add_opt_str(a, "flap_clock", s_flap.st.battery.clock);
     add_opt_str(a, "updated", s_flap.st.battery.time);
     publish_json("battery/attrs", a, true);
@@ -669,23 +670,13 @@ void bridge_on_tx(bool acked)
     post(acked ? MSG_TX_ACK : MSG_TX, NULL, 0);
 }
 
-// MSG_CHIP and MSG_PASSAGE_DIR: the passage id followed by one byte.
-static void post_passage(msg_type_t type, uint32_t passage, uint8_t value)
+// MSG_PASSAGE_DIR: the passage id followed by the direction.
+void bridge_label_passage(uint32_t passage, bool going_out)
 {
     uint8_t data[sizeof passage + 1];
     memcpy(data, &passage, sizeof passage);
-    data[sizeof passage] = value;
-    post(type, data, sizeof data);
-}
-
-void bridge_assign_chip(uint32_t passage, int slot)
-{
-    post_passage(MSG_CHIP, passage, (uint8_t)slot);
-}
-
-void bridge_label_passage(uint32_t passage, bool going_out)
-{
-    post_passage(MSG_PASSAGE_DIR, passage, going_out ? FLAP_DIR_OUT : FLAP_DIR_IN);
+    data[sizeof passage] = going_out ? FLAP_DIR_OUT : FLAP_DIR_IN;
+    post(MSG_PASSAGE_DIR, data, sizeof data);
 }
 
 void bridge_reset_calibration(void)
@@ -960,16 +951,10 @@ static void bridge_task(void *arg)
                 push_last_event();
                 break;
             }
-            case MSG_CHIP:
             case MSG_PASSAGE_DIR: {
                 uint32_t passage;
                 memcpy(&passage, m.data, sizeof passage);
-                uint8_t value = m.data[sizeof passage];
-                if (m.type == MSG_PASSAGE_DIR) {
-                    flap_label_passage(&s_flap, passage, (flap_dir_t)value);
-                } else if (flap_assign_chip(&s_flap, passage, value) && value && value <= FLAP_MAX_PETS) {
-                    push_pet(value);        // announces a pet seen for the first time
-                }
+                flap_label_passage(&s_flap, passage, (flap_dir_t)m.data[sizeof passage]);
                 break;
             }
             }

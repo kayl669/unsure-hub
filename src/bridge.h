@@ -22,8 +22,7 @@ void bridge_on_frame(const uint8_t *p, int n);
 // A command another hub sends to the flap, heard in listening mode (flap_hear_command).
 void bridge_on_hub_frame(const uint8_t *p, int n);
 void bridge_on_tx(bool acked);
-// Calibration of the passages of long reports, see flap_assign_chip and flap_label_passage.
-void bridge_assign_chip(uint32_t passage, int slot);
+// Calibration of the passages of long reports, see flap_label_passage.
 void bridge_label_passage(uint32_t passage, bool going_out);
 void bridge_reset_calibration(void);
 // Adds the pet of a chip number read from the flap, see flap_add_pet.

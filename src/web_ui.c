@@ -192,7 +192,7 @@ static void add_hex(cJSON *o, const char *key, const uint8_t *bytes, size_t n)
     cJSON_AddStringToObject(o, key, text);
 }
 
-// The chip names and directions given by the user.
+// The directions told by the user, and the records whose chip numbers can be read.
 static void add_calibration(cJSON *o, const flap_t *f)
 {
     const flap_calib_t *c = &f->st.calib;
@@ -213,18 +213,6 @@ static void add_calibration(cJSON *o, const flap_t *f)
     cJSON *readable = cJSON_AddArrayToObject(calibration, "readable");
     for (int pos = 0; pos < FLAP_LONG_RECORDS; pos++) {
         if (f->st.chip_key.known & (1u << pos)) cJSON_AddItemToArray(readable, cJSON_CreateNumber(pos + 1));
-    }
-    cJSON *chips = cJSON_AddArrayToObject(calibration, "chips");
-    for (int i = 0; i < FLAP_MAX_CHIPS; i++) {
-        const flap_chip_t *chip = &c->chips[i];
-        if (!chip->slot) continue;
-        char name[FLAP_NAME_LEN] = "";
-        if (chip->slot != FLAP_NOT_A_PET) flap_pet_name(f, chip->slot, name, sizeof name);
-        cJSON *entry = cJSON_CreateObject();
-        cJSON_AddNumberToObject(entry, "record", chip->pos + 1);
-        add_hex(entry, "chip", chip->chip, FLAP_CHIP_LEN);
-        add_opt_string(entry, "pet", name);    // null = not a pet
-        cJSON_AddItemToArray(chips, entry);
     }
 }
 
@@ -281,8 +269,8 @@ static cJSON *status_json(const bridge_status_t *s)
     }
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
-        cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f->st.battery.adc));
-        cJSON_AddNumberToObject(battery, "pct", flap_battery_pct(f->st.battery.adc));
+        cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f));
+        cJSON_AddNumberToObject(battery, "pct", flap_battery_pct(f));
     } else {
         cJSON_AddNullToObject(o, "battery");
     }
@@ -648,28 +636,23 @@ static esp_err_t pet_post(httpd_req_t *r)
     return back_to_status(r);
 }
 
-// Form fields: action = "reset", or id with action = "pet" (and slot: a pet slot, 0 to
-// forget, FLAP_NOT_A_PET), "out" or "in".
+// Form fields: action = "reset", or id with action = "out" or "in".
 static esp_err_t passage_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
     char body[128];
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
-    char id_text[12] = "", slot_text[4] = "", action[8] = "";
+    char id_text[12] = "", action[8] = "";
     bool too_long = false;
     form_get(body, "id", id_text, sizeof id_text, &too_long);
-    form_get(body, "slot", slot_text, sizeof slot_text, &too_long);
     form_get(body, "action", action, sizeof action, &too_long);
     uint32_t id = strtoul(id_text, NULL, 10);
-    long slot = strtol(slot_text, NULL, 10);
     if (!strcmp(action, "reset")) {
         bridge_reset_calibration();
-    } else if (id && !strcmp(action, "pet") && slot_text[0] && slot >= 0 && slot <= FLAP_NOT_A_PET) {
-        bridge_assign_chip(id, (int)slot);
     } else if (id && (!strcmp(action, "out") || !strcmp(action, "in"))) {
         bridge_label_passage(id, action[0] == 'o');
     } else {
-        return message(r, "400 Bad Request", "Invalid request", "Choose a pet or a direction.", 0);
+        return message(r, "400 Bad Request", "Invalid request", "Choose a direction.", 0);
     }
     return back_to_status(r);
 }

@@ -265,6 +265,48 @@ static void test_list_request_answer_and_ack(void)
     CHECK(!rec_read_answer(&key, a, 38, 0x0cf8, &record) && rec_report_type(&key, a, 38) == -1);
 }
 
+static void test_direction_and_battery(void)
+{
+    change_t c = change(0x0154, 0x11, 0x0154, UTC);
+    rec_key_t key = { 0 };
+    CHECK(hear(&c, UTC, 5, 5, &key));
+
+    uint8_t move[38], m[38] = { [4] = 36, [5] = 0x91, [6] = 30, [7] = REC_PASSAGE };
+    seal(move, 38, m, false);
+    CHECK(rec_read_direction(&key, move, 38) == REC_WENT_OUT);
+    m[23] = m[24] = 1;
+    seal(move, 38, m, false);
+    CHECK(rec_read_direction(&key, move, 38) == REC_CAME_IN);
+    m[23] = 2;
+    m[24] = 0;
+    seal(move, 38, m, false);
+    CHECK(rec_read_direction(&key, move, 38) == 0x0200);
+    CHECK(rec_read_direction(&key, move, 37) == -1);        // not the length it says
+    CHECK(rec_read_direction(&key, c.r, 69) == -1);         // a setting
+    m[7] = 0x0d;                                            // the state of the flap
+    seal(move, 38, m, false);
+    CHECK(rec_read_direction(&key, move, 38) == -1);
+
+    // 6126 mV, then the record of another type the module ignores
+    uint8_t power[57], p[57] = { [4] = 55, [5] = 0x91, [6] = 24, [7] = 0x0c, [15] = 0xee, [16] = 0x17,
+                                 [31] = 24, [32] = 0x10 };
+    seal(power, 57, p, false);
+    uint16_t millivolts = 0;
+    CHECK(rec_read_battery(&key, power, 57, &millivolts) && millivolts == 6126);
+    CHECK(!rec_read_battery(&key, power, 56, &millivolts) && rec_read_direction(&key, power, 57) == -1);
+    CHECK(!rec_read_battery(&key, move, 38, &millivolts));
+    p[17] = 1;                                              // no battery gives such a voltage
+    seal(power, 57, p, false);
+    CHECK(!rec_read_battery(&key, power, 57, &millivolts));
+    p[17] = 0;
+    seal(power, 57, p, false);
+    power[3] ^= 1;                                          // another session
+    CHECK(!rec_read_battery(&key, power, 57, &millivolts));
+    power[3] ^= 1;
+    key.valid = 0;
+    CHECK(!rec_read_battery(&key, power, 57, &millivolts) && millivolts == 6126);
+}
+
 static void test_garbage_is_safe(void)
 {
     rec_learn_t l = { 0 };
@@ -291,6 +333,7 @@ int main(void)
     test_other_reports_in_between();
     test_read_and_build();
     test_list_request_answer_and_ack();
+    test_direction_and_battery();
     test_garbage_is_safe();
     printf("All record tests passed\n");
     return 0;

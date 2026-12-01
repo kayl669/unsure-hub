@@ -4,13 +4,18 @@
 
 // record types
 #define TYPE_ACK      0x00
+#define TYPE_BATTERY  0x0c
 #define TYPE_STATUS   0x0d
 #define TYPE_SETTING  0x11
 #define TYPE_REQUEST  0x01
 
-// lengths of the records of a report: an acknowledgement, a setting, a passage or state
-#define ACK_RECORD    11
-#define LONG_RECORD   30
+// lengths of the records of a report: an acknowledgement, a battery, a passage or state
+#define ACK_RECORD     11
+#define BATTERY_RECORD 24
+#define LONG_RECORD    30
+// plausible voltages of the four cells of a flap, in millivolts
+#define BATTERY_MIN    1000
+#define BATTERY_MAX    10000
 
 // a record of a setting in a report: the length of the bytes after it, then the same as a
 // command, the first one starting at byte 6
@@ -294,4 +299,25 @@ int rec_report_type(const rec_key_t *key, const uint8_t *b, size_t n)
     if (!open_report(key, b, n, p) || p[8]) return -1;
     if (p[6] != ACK_RECORD && p[6] != RECORD_LEN && p[6] != LONG_RECORD) return -1;
     return p[7];
+}
+
+int rec_read_direction(const rec_key_t *key, const uint8_t *b, size_t n)
+{
+    uint8_t p[REC_KEY_LEN] = { 0 };
+    // header, a whole record and the checksum
+    if (n < 6 + 1 + LONG_RECORD + 1 || !open_report(key, b, n, p)) return -1;
+    if (p[6] != LONG_RECORD || p[7] != REC_PASSAGE || p[8]) return -1;
+    return p[23] << 8 | p[24];
+}
+
+bool rec_read_battery(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t *millivolts)
+{
+    uint8_t p[REC_KEY_LEN] = { 0 };
+    if (n < 6 + 1 + BATTERY_RECORD + 1 || !open_report(key, b, n, p)) return false;
+    if (p[6] != BATTERY_RECORD || p[7] != TYPE_BATTERY || p[8]) return false;
+    // 4 bytes, little endian
+    uint32_t value = (uint32_t)p[15] | (uint32_t)p[16] << 8 | (uint32_t)p[17] << 16 | (uint32_t)p[18] << 24;
+    if (value < BATTERY_MIN || value > BATTERY_MAX) return false;
+    *millivolts = (uint16_t)value;
+    return true;
 }

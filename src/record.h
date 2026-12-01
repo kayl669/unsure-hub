@@ -1,5 +1,6 @@
 // The records of some flaps (see "Records" in docs/PROTOCOL.md): the settings sent to the
-// flap, and the key of a session needed to send them, learnt while listening to another hub.
+// flap, the key of a session needed to send them, learnt while listening to another hub, and
+// what that key reads in the reports of the flap.
 //
 // Plain C without any ESP-IDF dependency, so it is also unit tested on the host
 // (test/test_record.c).
@@ -28,6 +29,11 @@
 #define REC_INDOOR       0x03     // as REC_KEEP_IN
 // a chip also takes REC_KEEP_OUT and REC_LOCKED: never seen from another hub, tried from
 // this one
+
+// direction of a passage
+#define REC_WENT_OUT     0x0000
+#define REC_CAME_IN      0x0101
+#define REC_NO_CHIP      0x02     // its low byte in every record seen without a chip
 
 // the target of the settings of the flap itself, and the byte ending them
 extern const uint8_t REC_FLAP[REC_TARGET_LEN];
@@ -90,6 +96,12 @@ bool rec_read_answer(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t 
 bool rec_read_ack(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t number);
 // The type of the first record of a report, -1 if it cannot be read.
 int rec_report_type(const rec_key_t *key, const uint8_t *b, size_t n);
+// The direction of the passage a report starts with, its bytes 23..24: REC_WENT_OUT,
+// REC_CAME_IN, or another value when no pet went through. -1 if the report does not start
+// with a passage of the session of the key.
+int rec_read_direction(const rec_key_t *key, const uint8_t *b, size_t n);
+// The battery voltage a report starts with. False for any other report or another session.
+bool rec_read_battery(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t *millivolts);
 
 // The time as the flap writes it: little endian year-2000:6, month:4, day:5, hour:5,
 // minute:6, second:6, in UTC.

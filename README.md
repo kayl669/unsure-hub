@@ -32,13 +32,13 @@ No cloud account, no official SureFlap Hub, no companion server, no TLS hacks, a
 * **Native Home Assistant MQTT Auto-Discovery:** a **SureFlap Cat Flap** device with the battery, the curfew and the lock-mode `select`, and a device per pet with its location and the list correcting it — no HA token or YAML needed.
 * **Automatic clock sync + onboard curfew (register-based flaps):** the hub keeps the flap clock on NTP time, and the status page writes the curfew times into the flap's registers (`519–523`), so that the flap applies them even if Wi-Fi or Home Assistant goes down.
 * **Real-time pet tracking & telemetry:** per-pet inside/outside state (with an optional toggle mode for Pet Door Connect units that send `0x61` for both entries and normal-speed exits), `0x40` peek (`looked in`) decoding, last event, battery voltage/percentage, flap clock, and curfew state.
-* **Pet passages from long reports:** [pets recognised by their chip number](#passages), with the direction told once on the status page.
+* **Pet passages from long reports:** [pets recognised by their chip number](#passages), with the direction read with the [command key](#command-key), or told once on the status page.
 * **Auto-learning session keystream:** the hub recovers the flap's per-session XOR keystream on pair/re-pair and verifies it against NTP time before writing any register.
 * **Wi-Fi and 802.15.4 on one chip:** the ESP32-C5 has a single radio, shared through the ESP-IDF coexistence arbitration with Wi-Fi modem sleep. The hub connects over 5 GHz only.
 * **Takes over from a previous hub:** with the radio address of that hub, the flap keeps talking to "its" hub, without a new pairing.
 * **Status LED:** on the on-board RGB LED, green while the flap is connected, blinking orange while the hub waits for it, blue in [listening mode](#listening), blinking red without Wi-Fi.
 * **Listening mode:** from the status page, the hub stays silent and [logs the exchanges of the flap with another hub](#listening).
-* **Flaps using records:** with a key [learnt in listening mode](#command-key), set the lock modes, a curfew applied by the hub and what each pet may do, from Home Assistant or the web pages. The hub [reads the chips of the flap](#flap-chips) when it connects.
+* **Flaps using records:** with a key [learnt in listening mode](#command-key), set the lock modes, a curfew applied by the hub and what each pet may do, from Home Assistant or the web pages, and follow the pets going in and out, with the battery of the flap. The hub [reads the chips of the flap](#flap-chips) when it connects.
 * **Web interface and wireless updates:** status page with a radio debug log, configuration page and ArduinoOTA-compatible updates.
 
 ---
@@ -146,6 +146,8 @@ Some flaps take their settings as [records](docs/PROTOCOL.md#records) which the 
 * turn the **curfew** on, with its button on the status page or the `Curfew` lock mode in Home Assistant. The curfew of the flap itself cannot be set: the hub sends **Keep In** and **Unlocked** at the times set next to that button, so it only changes while the hub is powered and hears the flap. A failed change is sent again every minute. Choosing another lock mode ends the curfew; turning it off with the button unlocks the flap;
 * set what each pet may do: **Unlocked**, **Indoor only**, **Keep Out** or **Locked**, from a list next to its current access on the status page, or from its list in Home Assistant. They are greyed out until the flap has told where it keeps the chip. **Keep Out** lets the pet go out and keeps it from coming back in; **Locked** keeps it from going through either way. Mind where the pet is when choosing one of them, as it may be shut outside.
 
+The same key reads, in the reports of the flap, the direction of the [passages](#passages) and the battery voltage. The flap seldom gives the latter (once in one night observed), so it may stay empty for a day.
+
 <a id="flap-chips"></a>
 
 **Chips of the flap.** The hub reads the memory of the flap by itself shortly after the flap connects: after a restart, after listening mode, or when the flap comes back after two minutes of silence. **Read the chips of the flap**, on the status page, reads it again, e.g. after adding a pet with the button of the flap.
@@ -166,16 +168,16 @@ Keep in mind:
 
 Some flaps report their passages in [long reports](docs/PROTOCOL.md#long-reports). The **Passages** section of the status page lists them, newest first; the actions on it are protected by the same password as the configuration.
 
-1. Let the pets go through the flap. The hub finds how to read their chip numbers, and **Pets** on the status page offers each unknown chip with its number: type the name and press **Add this pet**. To tell which key is right, it waits for the passages of two pets whose microchips start with the code of your country (the Wi-Fi country code) or of a manufacturer, or for several passages of one.
+1. Let the pets go through the flap. The hub finds how to read their chip numbers, and **Pets** on the status page offers each unknown chip with its number: type the name and press **Add this pet**. With the [command key](#command-key), a record without a chip, which follows most passages, tells it at once. Otherwise, to tell which key is right, the hub waits for the passages of two pets whose microchips start with the code of your country (the Wi-Fi country code) or of a manufacturer, or for several passages of one.
 2. Names and numbers can also be compiled in, with `PETS` and `CHIPS` of `secrets.h`: 15 digits for a microchip (as on the pet's papers, dots and spaces allowed), 10 hexadecimal digits for other tags. With such a number, the first passage is enough. The lines without a chip are greyed out.
-3. On a line matching a passage you saw, press **It went out** or **It came in**. The opposite direction is deduced.
+3. With the [command key](#command-key) of the session, the hub reads the direction by itself. A pet which did not go through, such as one only looking through the flap, stays where it was, and the last event reads **did not go through**. Otherwise, on a line matching a passage you saw, press **It went out** or **It came in**. The opposite direction is deduced.
 4. The following passages update the pet's location and the last event, in the web page and in Home Assistant.
 
-A line headed **record 2** (second event of one report) has its own direction values: tell its direction once too. After a new pairing the pets are recognised again by themselves; only the directions must be told again.
+A line headed **record 2** (second event of one report) has so far always been a record without a chip. With the command key, the hub greys these lines out once the same one has followed two different pets going through; until then they read **Unknown chip**. Should one name a pet, it has its own direction values, which the command key does not reach: tell its direction once too. After a new pairing the pets are recognised again by themselves; only the directions must be told again, or the command key captured again.
 
-A pet can also be chosen on a line with **Name chip**: once the hub can read the number, it is stored with the pet; before that, the name only holds for the session. **Calibration**, under the list, shows what the hub holds; **Reset the calibration** forgets everything but the pets.
-* Every line of the list is also [published over MQTT](MQTT_HOME_ASSISTANT.md#events-and-debug), whether it is named or not.
-* A pet that only looks through the flap can be reported as going out. [Setting its position](MQTT_HOME_ASSISTANT.md#positions) corrects it.
+**Calibration**, under the list, shows what the hub holds; **Reset the calibration** forgets everything but the pets.
+* Every line of the list is also [published over MQTT](MQTT_HOME_ASSISTANT.md#events-and-debug), whether its chip is that of a pet or not.
+* Where the direction was told by hand, a pet that only looks through the flap can be reported as going out. [Setting its position](MQTT_HOME_ASSISTANT.md#positions) corrects it.
 * The time of a passage is the time the hub received it, so passages kept by the flap while the hub was unreachable get the time of the reconnection.
 
 ## Home Assistant and MQTT

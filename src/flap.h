@@ -26,11 +26,10 @@
 // long reports (38, 69... bytes): see "Long reports" in docs/PROTOCOL.md
 #define FLAP_LONG_RECORDS    2      // records decoded in one report
 #define FLAP_CHIP_LEN        6
-#define FLAP_MAX_CHIPS       24
 #define FLAP_PASSAGES        16     // latest records, kept in memory
 #define FLAP_CHIP_TEXT       16     // 15 digits and the terminator
 #define FLAP_SEEN_CHIPS      8      // chip values compared to find a key, per record position
-#define FLAP_NOT_A_PET       (FLAP_MAX_PETS + 1)    // slot of a chip value to ignore
+#define FLAP_NOT_A_PET       (FLAP_MAX_PETS + 1)    // slot of a record without a chip
 // flap clock synchronisation
 #define FLAP_CLOCK_PERIOD_MS (24 * 3600000LL)   // routine resynchronisation (drift)
 #define FLAP_CLOCK_WRONG_MS  3600000LL          // minimum delay when the flap hour is wrong
@@ -58,11 +57,14 @@ typedef enum { FLAP_LOC_UNKNOWN, FLAP_LOC_INSIDE, FLAP_LOC_OUTSIDE } flap_locati
 typedef enum {
     FLAP_ACCESS_OUTDOOR, FLAP_ACCESS_INDOOR, FLAP_ACCESS_KEEP_OUT, FLAP_ACCESS_LOCKED, FLAP_ACCESS_COUNT
 } flap_pet_access_t;
-typedef enum { FLAP_DIR_IN, FLAP_DIR_OUT, FLAP_DIR_TRIED_OUT, FLAP_DIR_LOOKED_IN } flap_dir_t;
+// The last one is told by a flap using records, whichever side the pet stayed on.
+typedef enum {
+    FLAP_DIR_IN, FLAP_DIR_OUT, FLAP_DIR_TRIED_OUT, FLAP_DIR_LOOKED_IN, FLAP_DIR_NOT_THROUGH
+} flap_dir_t;
 typedef enum { FLAP_CURFEW_UNKNOWN, FLAP_CURFEW_OPEN, FLAP_CURFEW_LOCKED } flap_curfew_t;
 
 typedef enum {
-    FLAP_PUB_EVENT,     // a new movement: event + last_event
+    FLAP_PUB_EVENT,     // a new movement, or a pet which did not go through: event + last_event
     FLAP_PUB_PET,       // one pet (slot)
     FLAP_PUB_LOCK,
     FLAP_PUB_BATTERY,
@@ -109,19 +111,13 @@ typedef struct {
 
 // A record of a long report is encrypted: with the key of a session, a chip and a
 // direction keep the same bytes at a given position in the report. The key of the chip
-// bytes is found from the configured chip numbers; chips without a number and directions
-// are named by the user. All of it only holds for one session.
-typedef struct {
-    uint8_t slot;           // pet slot or FLAP_NOT_A_PET, 0 = free entry
-    uint8_t pos;            // position of the record in its report
-    uint8_t chip[FLAP_CHIP_LEN];
-} flap_chip_t;
-
+// bytes is found by the hub; a direction it cannot read is told by the user. All of it
+// only holds for one session.
 typedef struct {
     uint8_t hdr[2];         // session of the values
     uint8_t out_known;      // bit pos set = out[pos] is known
     uint8_t out[FLAP_LONG_RECORDS][2];    // direction bytes of a pet going out
-    flap_chip_t chips[FLAP_MAX_CHIPS];
+    uint8_t unused[192];    // chips once named by hand: keeps the size of the stored state
 } flap_calib_t;
 
 typedef struct {
@@ -133,6 +129,8 @@ typedef struct {
     uint8_t chip[FLAP_CHIP_LEN];
     char time[9];           // reception, local "HH:MM:SS"
     bool applied;           // already moved its pet
+    bool dir_read;          // the command key read its direction: no calibration is used
+    int8_t dir;             // then FLAP_DIR_IN, FLAP_DIR_OUT, or -1 if no pet went through
 } flap_passage_t;
 
 // The key of the chip bytes, per record position.
@@ -186,7 +184,9 @@ typedef struct {
         flap_access_t chips[FLAP_MAX_PETS];
     } records;                  // states saved before it existed end here
     uint8_t hub_curfew;         // the hub applies the curfew times to a flap using records
-                                // keep last: states saved before it existed end here
+                                // states saved before it existed end here
+    uint16_t battery_mv;        // battery of a flap using records, 0 = battery.adc holds it;
+                                // within the former padding: no change of the stored size
 } flap_state_t;
 
 typedef struct {
@@ -231,6 +231,8 @@ typedef struct {
     uint32_t passage_id;
     uint8_t seen_hdr[2];    // session of the values below
     flap_seen_t seen[FLAP_LONG_RECORDS][FLAP_SEEN_CHIPS];
+    // the chips as received in the latest report of a pet going through with a second record
+    struct { uint8_t hdr[2], first[FLAP_CHIP_LEN], second[FLAP_CHIP_LEN]; } pair;
     bool cfg_dirty;         // names, chip numbers or curfew times of cfg changed: to be saved
     rec_learn_t learn;      // the change heard through another hub, to learn its key
     int64_t utc;            // time of the latest tick, 0 until the clock is synchronised
@@ -308,23 +310,20 @@ bool flap_set_pet_location(flap_t *f, int slot, int location, flap_time_t t);
 // Call regularly and after every event: command timeout and flap clock synchronisation.
 void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms);
 
-// The pet slot of the chip of a passage (from its number, else as named by the user),
-// FLAP_NOT_A_PET (no chip, or named so), or 0 if it is unknown.
+// The pet slot of the chip number of a passage, FLAP_NOT_A_PET without a chip, or 0 if it
+// is unknown.
 int flap_passage_slot(const flap_t *f, const flap_passage_t *p);
 // The chip number of a passage, all zero without a chip. False until the key is found.
 bool flap_passage_number(const flap_t *f, const flap_passage_t *p, uint8_t number[FLAP_CHIP_LEN]);
-// FLAP_DIR_IN or FLAP_DIR_OUT, -1 if the record says neither or is not calibrated.
+// FLAP_DIR_IN or FLAP_DIR_OUT, -1 if the record says neither or cannot be read: the command
+// key reads the first record of a report, the others need to be calibrated.
 int flap_passage_dir(const flap_t *f, const flap_passage_t *p);
-// Names the chip of a recent passage: a pet slot, FLAP_NOT_A_PET, or 0 to forget it.
-// A chip number which can be read goes with the pet slot (cfg), for every session; other
-// values only hold for the session. Applies to the next passages. False if the passage is
-// no longer kept, the slot is invalid or the chip list is full.
-bool flap_assign_chip(flap_t *f, uint32_t id, int slot);
 // Tells that a recent passage was a pet going out (FLAP_DIR_OUT) or coming in
 // (FLAP_DIR_IN), which calibrates the direction of its position. Applies to the next ones.
-// Only for a passage whose chip is named as a pet.
+// Only for a passage whose chip is that of a pet and whose direction cannot be read. False
+// otherwise, or if the passage is no longer kept.
 bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir);
-// Forgets every chip name, direction and chip key.
+// Forgets every direction and chip key.
 void flap_reset_calibration(flap_t *f);
 // "1:250268500000001,2:0a1b2c3d4e" -> cfg->numbers: 15 digits for a microchip (country
 // and number), 10 hexadecimal digits for another tag; spaces, dots and dashes are
@@ -376,8 +375,9 @@ bool flap_rename_pet(flap_t *f, int slot, const char *name);
 // pets[] -> "1:Luna,2:Milo", the inverse of flap_parse_pets.
 void flap_format_pets(const flap_cfg_t *cfg, char *out, size_t len);
 void flap_format_event(const flap_t *f, const flap_event_t *ev, char *out, size_t len);
-double flap_battery_volts(uint8_t adc);
-int flap_battery_pct(uint8_t adc);
+// The latest battery of the flap, to 2 decimals and in percent, once st.battery.valid.
+double flap_battery_volts(const flap_t *f);
+int flap_battery_pct(const flap_t *f);
 // "1:Luna,2:Milo" -> pets[]. Returns false on a malformed entry or a bad slot.
 bool flap_parse_pets(const char *spec, char pets[FLAP_MAX_PETS][FLAP_NAME_LEN]);
 bool flap_parse_hhmm(const char *s, uint16_t *minutes);
