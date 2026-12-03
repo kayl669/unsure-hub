@@ -120,4 +120,4 @@ data:
   payload: inside
 ```
 
-**Names:** type them on the status page, edit the text entity, or publish the name to `<prefix>/pet/<slot>/name/set`. The hub saves it and updates the entity names, the last event and the web page. A pet the flap reports without a name appears as `Pet <slot>`, ready to be named. An empty name forgets the pet, with its chip and location, and removes its entities; a chip still in the flap comes back at the next reading. A name you override in the Home Assistant entity settings takes precedence over the hub's.
+**Names:** type them on the status page, edit the text entity, or publish the name to `<prefix>/pet/<slot>/name/set`. The hub saves it and updates the entity names, the last event and the web page. A pet the flap reports without a name appears as `Pet <slot>`, ready to be named. An empty name forgets the pet, with its chip and location, and removes its entities; its chip is then ignored, so that reading the flap does not add it again. A name you override in the Home Assistant entity settings takes precedence over the hub's.

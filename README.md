@@ -154,7 +154,7 @@ The same key reads, in the reports of the flap, the direction of the [passages](
 
 * The flap sends its places one at a time: a reading takes a few minutes. A lock or access command goes first, and the reading starts again afterwards.
 * The pets get the access the flap has for them, and their access lists can be used.
-* A chip of no configured pet is **added as a new pet** (`Pet 5`, …) in a free slot, with its Home Assistant entities: name it on the status page. A chip still in the flap comes back after its pet is forgotten.
+* A chip of no configured pet is **added as a new pet** (`Pet 5`, …) in a free slot, with its Home Assistant entities: name it on the status page. Forgetting a pet ignores its chip: it is no longer added, even after a restart, and is listed under **Ignored chips** on the status page, where naming it adds it back.
 * A pet whose chip has left the flap is kept, with its access list greyed out.
 
 Keep in mind:
@@ -184,7 +184,7 @@ A line headed **record 2** (second event of one report) has so far always been a
 
 With MQTT configured, the hub appears in Home Assistant through MQTT Discovery, as a **SureFlap Cat Flap** device (the lock mode, the curfew, the battery and the last event) and one device per pet, named after it: its location, its name, a location setting and, for a [flap using records](#command-key), its access. Pets are numbered 1 to 8 (the chip slot of a register-based flap), so renaming one keeps its device, entities and history.
 
-On the status page, each pet is named in its row of **Pets**; saving an empty name forgets the pet, with its chip and position. When a pet used another door, set its position there with **Inside** / **Outside**, or from Home Assistant.
+On the status page, each pet is named in its row of **Pets**; saving an empty name forgets the pet, with its chip and position, and ignores that chip: reading the flap no longer adds it. When a pet used another door, set its position there with **Inside** / **Outside**, or from Home Assistant.
 
 The topics, the payloads, the entities and the commands are described in [`MQTT_HOME_ASSISTANT.md`](MQTT_HOME_ASSISTANT.md). An example dashboard section and optional automations are in [`homeassistant/`](homeassistant/README.md).
 

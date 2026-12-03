@@ -734,6 +734,32 @@ static void test_rename_and_unnamed_pets(void)
     CHECK(slot && (f.cfg.numbered & (1u << (slot - 1))));
     CHECK(flap_rename_pet(&f, slot, "   "));
     CHECK(!flap_pet_known(&f, slot) && !(f.cfg.numbered & (1u << (slot - 1))));
+    // its chip is ignored, until a pet has it again
+    CHECK(f.cfg.ignored_count == 1 && !memcmp(f.cfg.ignored[0], NUMBER, FLAP_CHIP_LEN));
+    CHECK(flap_add_pet(&f, NUMBER, "Felix") && f.cfg.ignored_count == 0);
+}
+
+static void test_ignored_chips_are_stored(void)
+{
+    flap_cfg_t cfg;
+    char list[136];
+    CHECK(flap_parse_ignored("250.268500000001, 0a1b2c3d4e,,", &cfg) && cfg.ignored_count == 2);
+    flap_format_ignored(&cfg, list, sizeof list);
+    CHECK(!strcmp(list, "250268500000001,0a1b2c3d4e"));
+    CHECK(flap_parse_ignored("", &cfg) && cfg.ignored_count == 0);
+    // a malformed entry is left out, the others are kept
+    CHECK(!flap_parse_ignored("12345,0a1b2c3d4e", &cfg) && cfg.ignored_count == 1);
+
+    // the stored list holds them all; beyond, the oldest gives way
+    flap_t f = make(false, false);
+    for (int i = 1; i <= FLAP_MAX_IGNORED + 1; i++) {
+        const uint8_t number[FLAP_CHIP_LEN] = { (uint8_t)i, 0, 0, 0, 0x80, 0x3e };    // 250...
+        CHECK(flap_add_pet(&f, number, "Felix") == 3 && flap_rename_pet(&f, 3, ""));
+    }
+    CHECK(f.cfg.ignored_count == FLAP_MAX_IGNORED && f.cfg.ignored[0][0] == 2);
+    flap_format_ignored(&f.cfg, list, sizeof list);
+    CHECK(strlen(list) == FLAP_MAX_IGNORED * 16 - 1 && list[strlen(list) - 1] == '9');
+    CHECK(flap_parse_ignored(list, &cfg) && !memcmp(cfg.ignored, f.cfg.ignored, sizeof cfg.ignored));
 }
 
 // One record of a long report: a pet at the flap. `event` makes the record unique.
@@ -1513,6 +1539,36 @@ static void test_chips_read_after_the_flap_connects(void)
     CHECK(!f.list.step && !strncmp(f.list.status, "1 chips read", 12));
 }
 
+// The chip of a forgotten pet stays out of the pets at the next reading, as after a restart.
+static void test_chip_reading_leaves_ignored_chips_out(void)
+{
+    flap_t f = make_records(true);
+    flap_read_chips(&f, 0);
+    feed_answer(&f, 101, 0x0183, 10000);
+    feed_place(&f, 0x0184, TAG, REC_INDOOR, 3, 20000);
+    flap_tick(&f, utc_at(UTC + 20), 20000 + FLAP_LIST_STEP_MS);
+    CHECK(flap_pet_known(&f, 3) && !strncmp(f.list.status, "1 chips read", 12));
+    CHECK(flap_rename_pet(&f, 3, "") && f.cfg.ignored_count == 1);
+
+    flap_t g;
+    flap_init(&g, &f.cfg, &OPS, &f.st);
+    CHECK(g.cfg.ignored_count == 1);
+    flap_tick(&g, utc_at(UTC + 100), 100000);
+    flap_read_chips(&g, 100000);
+    CHECK(!strcmp(g.list.status, "reading"));
+    feed_answer(&g, g.st.records.key.number, 0x0190, 110000);
+    feed_place(&g, 0x0191, TAG, REC_INDOOR, 3, 120000);
+    CHECK(!flap_pet_known(&g, 3) && g.cfg.numbered == 3 && g.cfg.ignored_count == 1);
+    uint8_t fresh[4][FLAP_CHIP_LEN];
+    CHECK(flap_new_chips(&g, fresh, 4) == 0);
+    flap_tick(&g, utc_at(UTC + 120), 120000 + FLAP_LIST_STEP_MS);
+    CHECK(!strncmp(g.list.status, "1 chips read", 12));
+
+    // naming it adds it back, and its access is known
+    CHECK(flap_add_pet(&g, g.cfg.ignored[0], "Tag") == 3 && g.cfg.ignored_count == 0);
+    CHECK(!memcmp(g.cfg.numbers[2], TAG, FLAP_CHIP_LEN) && flap_pet_access(&g, 3) == 1);
+}
+
 // A passage made during the reading comes in the report of a place, after its record.
 static void test_chip_reading_goes_on_when_a_passage_joins_a_report(void)
 {
@@ -1936,6 +1992,7 @@ int main(void)
     test_clock_sync_on_dst_and_wrong_flap_clock();
     test_clock_sync_failures();
     test_rename_and_unnamed_pets();
+    test_ignored_chips_are_stored();
     test_long_report_needs_a_chip_number_and_a_direction();
     test_long_report_labelled_when_coming_in();
     test_long_report_repeats_and_second_record();
@@ -1965,6 +2022,7 @@ int main(void)
     test_chip_reading_gives_way_to_commands();
     test_chip_reading_without_answer_or_key();
     test_chip_reading_without_a_free_pet();
+    test_chip_reading_leaves_ignored_chips_out();
     test_chip_reading_goes_on_when_a_passage_joins_a_report();
     test_records_unchanged_setting_is_confirmed();
     test_records_passages_move_pets_without_calibration();

@@ -160,24 +160,25 @@ function element(tag, attributes, ...children) {
     return node;
 }
 
-// A chip read from the flap that no pet has yet: naming it adds the pet.
-function newChipRow(chip) {
+// A chip that no pet has: a new one read from the flap, or that of a forgotten pet. Naming
+// it adds the pet.
+function chipRow(chip, label) {
     return element('form', {method: 'POST', action: '/pets', className: 'new-chip'},
-        element('span', {}, `New chip ${chip}`),
+        element('span', {}, `${label} ${chip}`),
         element('input', {type: 'hidden', name: 'chip', value: chip}),
         element('input', {name: 'name', placeholder: 'Pet name', required: true, maxLength: 31}),
         element('button', {type: 'submit', className: 'btn btn-light btn-small'}, 'Add this pet'));
 }
 
-let shownChips = '';
+const shownChips = {};
 
 // Rebuilt only on a change, and never while a name is being typed.
-function showNewChips(chips) {
-    const list = document.getElementById('new-chips');
+function showChips(id, chips, label) {
+    const list = document.getElementById(id);
     const content = JSON.stringify(chips);
-    if (content === shownChips || list.contains(document.activeElement)) return;
-    shownChips = content;
-    list.replaceChildren(...chips.map(newChipRow));
+    if (content === shownChips[id] || list.contains(document.activeElement)) return;
+    shownChips[id] = content;
+    list.replaceChildren(...chips.map(chip => chipRow(chip, label)));
 }
 
 // A passage of the flap, with buttons telling its direction where the hub cannot read it.
@@ -256,7 +257,9 @@ function showStatus(s) {
     // a command is confirmed within seconds
     clearTimeout(soon);
     if (s.command_status.startsWith('sending')) soon = setTimeout(refreshStatus, 3000);
-    showNewChips(s.new_chips);
+    showChips('new-chips', s.new_chips, 'New chip');
+    showChips('ignored-list', s.ignored_chips, 'Chip');
+    document.getElementById('ignored-chips').hidden = !s.ignored_chips.length;
     showPassages(s);
     showCalibration(s.calibration);
 }
@@ -361,8 +364,8 @@ document.getElementById('save-log').addEventListener('click', saveLog);
 document.getElementById('pets').addEventListener('submit', event => {
     const name = event.target.elements.namedItem('name');
     if (name && !name.value.trim()
-        && !confirm(`Forget ${event.submitter.dataset.pet}: its name, chip and position? A chip still in the flap `
-            + 'comes back at the next reading.')) {
+        && !confirm(`Forget ${event.submitter.dataset.pet}: its name, chip and position? Its chip is then `
+            + 'ignored: reading the flap no longer adds it, and Ignored chips can add it back.')) {
         event.preventDefault();
     }
     const select = event.target.elements.access;

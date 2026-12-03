@@ -30,6 +30,7 @@
 #define FLAP_CHIP_TEXT       16     // 15 digits and the terminator
 #define FLAP_SEEN_CHIPS      8      // chip values compared to find a key, per record position
 #define FLAP_NOT_A_PET       (FLAP_MAX_PETS + 1)    // slot of a record without a chip
+#define FLAP_MAX_IGNORED     8      // chips of forgotten pets, kept from coming back
 // flap clock synchronisation
 #define FLAP_CLOCK_PERIOD_MS (24 * 3600000LL)   // routine resynchronisation (drift)
 #define FLAP_CLOCK_WRONG_MS  3600000LL          // minimum delay when the flap hour is wrong
@@ -80,6 +81,8 @@ typedef struct {
     uint8_t numbers[FLAP_MAX_PETS][FLAP_CHIP_LEN];    // chip number of each slot, see flap_parse_chips
     uint8_t numbered;                           // bit slot-1 set = the slot has a chip number
     uint16_t home_country;                      // see flap_country_number, 0 = unknown
+    uint8_t ignored[FLAP_MAX_IGNORED][FLAP_CHIP_LEN];   // chips of forgotten pets, oldest first
+    uint8_t ignored_count;
 } flap_cfg_t;
 
 // Local wall-clock time. valid = false until the clock is synchronised.
@@ -283,7 +286,7 @@ bool flap_command_key_ready(const flap_t *f);
 // using records is read shortly after.
 void flap_connected(flap_t *f, int64_t now_ms);
 // Reads that memory at once: where the flap keeps each chip and its access. A chip of no
-// configured pet is added as a new pet (cfg), in a free slot.
+// configured pet, unless ignored, is added as a new pet (cfg), in a free slot.
 void flap_read_chips(flap_t *f, int64_t now_ms);
 // Reports such a reading that cannot be started at all.
 void flap_refuse_chips(flap_t *f, const char *reason);
@@ -333,13 +336,20 @@ bool flap_parse_chips(const char *spec, flap_cfg_t *cfg);
 bool flap_parse_chip(const char *text, uint8_t number[FLAP_CHIP_LEN]);
 // cfg->numbers -> "1:250268500000001,2:0a1b2c3d4e", the inverse of flap_parse_chips.
 void flap_format_chips(const flap_cfg_t *cfg, char *out, size_t len);
+// "250268500000001,0a1b2c3d4e" -> cfg->ignored, the chips of forgotten pets. False on a
+// malformed entry, which is left out, or beyond FLAP_MAX_IGNORED.
+bool flap_parse_ignored(const char *spec, flap_cfg_t *cfg);
+// cfg->ignored -> "250268500000001,0a1b2c3d4e", the inverse of flap_parse_ignored.
+void flap_format_ignored(const flap_cfg_t *cfg, char *out, size_t len);
 // The numeric ISO 3166 code starting the microchip numbers of a country ("FR" -> 250),
 // 0 if unknown.
 uint16_t flap_country_number(const char *alpha2);
-// The chip numbers read from the flap that no pet has yet: at most max, returns the count.
+// The chip numbers read from the flap that no pet has yet, and are not ignored: at most max,
+// returns the count.
 int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max);
 // Adds the pet of a chip number: to the slot already holding it, else to the pet of that
-// name without a number, else to a free slot. Returns the slot, 0 if refused.
+// name without a number, else to a free slot. An ignored chip is no longer ignored. Returns
+// the slot, 0 if refused.
 int flap_add_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], const char *name);
 // A chip number as written on its papers, in one of the two forms above.
 void flap_format_chip(const uint8_t number[FLAP_CHIP_LEN], char out[FLAP_CHIP_TEXT]);
@@ -368,8 +378,9 @@ int flap_location_from_name(const char *name);      // "inside" or "outside", -1
 bool flap_pet_known(const flap_t *f, int slot);
 // The configured name, "Pet <slot>" without one, "unknown" for slot 0.
 void flap_pet_name(const flap_t *f, int slot, char *out, size_t len);
-// Names a pet. An empty name forgets the pet, with its chip number and location; the default
-// name "Pet <slot>" only removes its name. False if the slot or the name is invalid (31
+// Names a pet. An empty name forgets the pet, with its chip number and location, and ignores
+// that chip: reading the flap no longer adds it as a pet. The default name "Pet <slot>" only
+// removes its name. False if the slot or the name is invalid (31
 // bytes at most, no comma nor control character).
 bool flap_rename_pet(flap_t *f, int slot, const char *name);
 // pets[] -> "1:Luna,2:Milo", the inverse of flap_parse_pets.

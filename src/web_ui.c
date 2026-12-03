@@ -303,6 +303,13 @@ static cJSON *status_json(const bridge_status_t *s)
         flap_format_chip(numbers[i], chip);
         cJSON_AddItemToArray(fresh, cJSON_CreateString(chip));
     }
+    // those of forgotten pets, which can be added again
+    cJSON *ignored = cJSON_AddArrayToObject(o, "ignored_chips");
+    for (int i = 0; i < f->cfg.ignored_count; i++) {
+        char chip[FLAP_CHIP_TEXT];
+        flap_format_chip(f->cfg.ignored[i], chip);
+        cJSON_AddItemToArray(ignored, cJSON_CreateString(chip));
+    }
     add_passages(o, f);
     add_calibration(o, f);
     return o;

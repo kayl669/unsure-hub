@@ -109,9 +109,38 @@ void flap_pet_name(const flap_t *f, int slot, char *out, size_t len)
     else snprintf(out, len, "Pet %d", slot);
 }
 
-// Forgets a pet: its name, chip number and location.
+static int ignored_index(const flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
+{
+    for (int i = 0; i < cfg->ignored_count; i++) {
+        if (!memcmp(cfg->ignored[i], number, FLAP_CHIP_LEN)) return i;
+    }
+    return -1;
+}
+
+// Adds a chip to the ignored ones, the oldest giving way when they are too many.
+static void ignore_chip(flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
+{
+    if (ignored_index(cfg, number) >= 0) return;
+    if (cfg->ignored_count == FLAP_MAX_IGNORED) {
+        memmove(cfg->ignored[0], cfg->ignored[1], sizeof cfg->ignored - sizeof cfg->ignored[0]);
+        cfg->ignored_count--;
+    }
+    memcpy(cfg->ignored[cfg->ignored_count++], number, FLAP_CHIP_LEN);
+}
+
+static void unignore_chip(flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
+{
+    int i = ignored_index(cfg, number);
+    if (i < 0) return;
+    memmove(cfg->ignored[i], cfg->ignored[i + 1], (size_t)(cfg->ignored_count - i - 1) * FLAP_CHIP_LEN);
+    cfg->ignored_count--;
+    memset(cfg->ignored[cfg->ignored_count], 0, FLAP_CHIP_LEN);
+}
+
+// Forgets a pet: its name, chip number and location. Its chip is ignored from then on.
 static void erase_pet(flap_t *f, int slot)
 {
+    if (f->cfg.numbered & BIT_(slot - 1)) ignore_chip(&f->cfg, f->cfg.numbers[slot - 1]);
     memset(f->cfg.pets[slot - 1], 0, FLAP_NAME_LEN);
     f->cfg.numbered &= (uint8_t)~BIT_(slot - 1);
     memset(f->cfg.numbers[slot - 1], 0, FLAP_CHIP_LEN);
@@ -312,6 +341,38 @@ void flap_format_chips(const flap_cfg_t *cfg, char *out, size_t len)
         char text[FLAP_CHIP_TEXT];
         flap_format_chip(cfg->numbers[i], text);
         used += (size_t)snprintf(out + used, len - used, "%s%d:%s", used ? "," : "", i + 1, text);
+    }
+}
+
+bool flap_parse_ignored(const char *spec, flap_cfg_t *cfg)
+{
+    memset(cfg->ignored, 0, sizeof cfg->ignored);
+    cfg->ignored_count = 0;
+    bool ok = true;
+    for (const char *p = spec; *p;) {
+        size_t n = strcspn(p, ",");
+        uint8_t number[FLAP_CHIP_LEN];
+        if (strspn(p, " ") >= n) {
+            // an empty entry
+        } else if (!parse_chip(p, n, number) || cfg->ignored_count == FLAP_MAX_IGNORED) {
+            ok = false;
+        } else {
+            ignore_chip(cfg, number);
+        }
+        p += n;
+        if (*p) p++;
+    }
+    return ok;
+}
+
+void flap_format_ignored(const flap_cfg_t *cfg, char *out, size_t len)
+{
+    size_t used = 0;
+    if (len) out[0] = '\0';
+    for (int i = 0; i < cfg->ignored_count && used < len; i++) {
+        char text[FLAP_CHIP_TEXT];
+        flap_format_chip(cfg->ignored[i], text);
+        used += (size_t)snprintf(out + used, len - used, "%s%s", used ? "," : "", text);
     }
 }
 
@@ -805,9 +866,14 @@ static void list_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     flog(f, "CHIPS: %s", f->list.status);
 }
 
-// Adds a chip of the flap that no pet has, under the default name of a free slot.
+// Adds a chip of the flap that no pet has, under the default name of a free slot, unless it
+// is that of a forgotten pet.
 static void add_chip_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], unsigned place)
 {
+    if (ignored_index(&f->cfg, number) >= 0) {
+        flog(f, "CHIPS: place %u holds an ignored chip", place);
+        return;
+    }
     // a number which cannot be written in the configuration would not survive a restart
     char text[FLAP_CHIP_TEXT];
     uint8_t back[FLAP_CHIP_LEN];
@@ -1498,16 +1564,19 @@ static flap_calib_t *calib_for(flap_t *f, const flap_passage_t *p)
     return c;
 }
 
-// Gives a chip number to a pet slot and takes it away from any other.
+// Gives a chip number to a pet slot and takes it away from any other, or from the ignored ones.
 static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN])
 {
+    uint8_t copy[FLAP_CHIP_LEN];
+    memcpy(copy, number, FLAP_CHIP_LEN);    // number may lie in what is cleared below
+    unignore_chip(&f->cfg, copy);
     for (int i = 0; i < FLAP_MAX_PETS; i++) {
-        if ((f->cfg.numbered & BIT_(i)) && !memcmp(f->cfg.numbers[i], number, FLAP_CHIP_LEN)) {
+        if ((f->cfg.numbered & BIT_(i)) && !memcmp(f->cfg.numbers[i], copy, FLAP_CHIP_LEN)) {
             f->cfg.numbered &= (uint8_t)~BIT_(i);
             memset(f->cfg.numbers[i], 0, FLAP_CHIP_LEN);
         }
     }
-    memcpy(f->cfg.numbers[slot - 1], number, FLAP_CHIP_LEN);
+    memcpy(f->cfg.numbers[slot - 1], copy, FLAP_CHIP_LEN);
     f->cfg.numbered |= (uint8_t)BIT_(slot - 1);
     f->cfg_dirty = true;
 }
@@ -1701,7 +1770,7 @@ int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max)
             if (!v->count) continue;
             uint8_t number[FLAP_CHIP_LEN];
             for (int j = 0; j < FLAP_CHIP_LEN; j++) number[j] = v->chip[j] ^ k->key[pos][j];
-            if (is_blank(number) || slot_of_number(f, number)) continue;
+            if (is_blank(number) || slot_of_number(f, number) || ignored_index(&f->cfg, number) >= 0) continue;
             bool listed = false;
             for (int j = 0; j < count; j++) listed = listed || !memcmp(out[j], number, FLAP_CHIP_LEN);
             if (!listed) memcpy(out[count++], number, FLAP_CHIP_LEN);

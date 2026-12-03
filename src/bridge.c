@@ -602,6 +602,7 @@ static void save_settings(void)
     s_flap.cfg_dirty = false;
     flap_format_pets(&s_flap.cfg, g_cfg.pets, sizeof g_cfg.pets);
     flap_format_chips(&s_flap.cfg, g_cfg.chips, sizeof g_cfg.chips);
+    flap_format_ignored(&s_flap.cfg, g_cfg.ignored, sizeof g_cfg.ignored);
     fmt_hhmm(g_cfg.cf_lock, s_flap.cfg.fallback_lock_min);
     fmt_hhmm(g_cfg.cf_unlock, s_flap.cfg.fallback_unlock_min);
     cfg_save();
@@ -983,6 +984,7 @@ void bridge_start(void)
     cfg.home_country = flap_country_number(g_cfg.country);
     if (!flap_parse_pets(g_cfg.pets, cfg.pets)) ESP_LOGW(TAG, "invalid pet list '%s'", g_cfg.pets);
     if (!flap_parse_chips(g_cfg.chips, &cfg)) ESP_LOGW(TAG, "invalid chip list '%s'", g_cfg.chips);
+    if (!flap_parse_ignored(g_cfg.ignored, &cfg)) ESP_LOGW(TAG, "invalid ignored chips '%s'", g_cfg.ignored);
     uint16_t minutes;
     cfg.fallback_lock_min = flap_parse_hhmm(g_cfg.cf_lock, &minutes) ? minutes : 18 * 60 + 30;
     cfg.fallback_unlock_min = flap_parse_hhmm(g_cfg.cf_unlock, &minutes) ? minutes : 6 * 60;
