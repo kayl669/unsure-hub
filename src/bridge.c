@@ -207,11 +207,6 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     for (int i = 0; i < FLAP_CHIP_LEN; i++) snprintf(chip + 2 * i, 3, "%02x", p->chip[i]);
     snprintf(code, sizeof code, "%02x%02x", p->code[0], p->code[1]);
     int slot = flap_passage_slot(f, p), dir = flap_passage_dir(f, p);
-    bool ignored = slot == FLAP_NOT_A_PET;
-    if (ignored) {
-        slot = 0;
-        dir = -1;
-    }
     char name[FLAP_NAME_LEN] = "";
     if (slot) flap_pet_name(f, slot, name, sizeof name);
     cJSON *o = cJSON_CreateObject();
@@ -224,11 +219,9 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     add_opt_str(o, "pet", name);
     add_opt_str(o, "direction", dir < 0 ? NULL : flap_dir_name(dir));
     cJSON_AddBoolToObject(o, "direction_read", p->dir_read);
-    cJSON_AddBoolToObject(o, "ignored", ignored);
     uint8_t number[FLAP_CHIP_LEN];
     char text[FLAP_CHIP_TEXT] = "";
-    static const uint8_t none[FLAP_CHIP_LEN];
-    if (flap_passage_number(f, p, number) && memcmp(number, none, sizeof none)) flap_format_chip(number, text);
+    if (flap_passage_number(f, p, number)) flap_format_chip(number, text);
     add_opt_str(o, "chip_number", text);
     return o;
 }

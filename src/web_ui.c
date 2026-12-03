@@ -175,12 +175,13 @@ static void add_hhmm(cJSON *o, const char *key, unsigned minutes)
     cJSON_AddStringToObject(o, key, text);
 }
 
-// Records of the long reports, newest first.
+// Records of the long reports, newest first, but those without a chip.
 static void add_passages(cJSON *o, const flap_t *f)
 {
     cJSON *array = cJSON_AddArrayToObject(o, "passages");
     for (uint32_t i = 0; i < FLAP_PASSAGES && i < f->passage_id; i++) {
         const flap_passage_t *p = &f->passages[(f->passage_id - 1 - i) % FLAP_PASSAGES];
+        if (flap_passage_slot(f, p) == FLAP_NOT_A_PET) continue;
         cJSON_AddItemToArray(array, bridge_passage_json(f, p));
     }
 }

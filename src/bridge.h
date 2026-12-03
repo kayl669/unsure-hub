@@ -46,5 +46,6 @@ void bridge_on_connect(void);
 void bridge_read_chips(void);
 
 void bridge_get_status(bridge_status_t *out);
-// A passage as published over MQTT and listed by the web page. The caller frees it.
+// A passage as published over MQTT and listed by the web page, which both leave out the
+// records without a chip. The caller frees it.
 cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p);

@@ -248,10 +248,6 @@ table.pets td {
     margin-top: 6px
 }
 
-.passage.ignored {
-    opacity: .55
-}
-
 .calibration {
     font-size: .85rem;
     margin: 6px 0 10px

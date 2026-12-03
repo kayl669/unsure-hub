@@ -842,7 +842,7 @@ static void test_long_report_needs_a_chip_number_and_a_direction(void)
     send_one(&f, 6, MILO, 0x62, 300000);
     send_one(&f, 7, STRANGER, 0x60, 400000);
     CHECK(spy.events == 2 && f.st.location[1] == FLAP_LOC_INSIDE && f.passage_id == 7);
-    CHECK(spy.passages == 7);
+    CHECK(spy.passages == 6);       // all but the record without a chip
 }
 
 static void test_long_report_labelled_when_coming_in(void)
@@ -1771,8 +1771,9 @@ static void test_records_chip_key_is_that_of_the_record_without_chip(void)
     // the first record without a chip is enough, before any configured number appears
     feed_passage(&f, 1, BLANK, 0x0202, 1000);
     CHECK(flap_passage_slot(&f, newest(&f)) == FLAP_NOT_A_PET);
+    CHECK(f.passage_id == 1 && spy.passages == 0);      // kept, but not published
     feed_passage(&f, 2, LUNA, REC_WENT_OUT, 2000);
-    CHECK(spy.events == 1 && f.st.location[0] == FLAP_LOC_OUTSIDE);
+    CHECK(spy.events == 1 && f.st.location[0] == FLAP_LOC_OUTSIDE && spy.passages == 1);
 
     // after a restart one pet looks through the flap again and again: it stays a pet
     flap_t g;

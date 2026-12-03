@@ -182,14 +182,14 @@ function showNewChips(chips) {
 
 // A passage of the flap, with buttons telling its direction where the hub cannot read it.
 function passageRow(passage) {
-    const who = passage.ignored ? 'No chip' : passage.pet ?? 'Unknown chip';
+    const who = passage.pet ?? 'Unknown chip';
     const record = passage.record > 1 ? `, record ${passage.record}` : '';
     const direction = {in: 'came in', out: 'went out'}[passage.direction]
         ?? (passage.direction_read ? 'did not go through' : 'direction unknown');
-    const row = element('div', {className: passage.ignored ? 'passage ignored' : 'passage'},
+    const row = element('div', {className: 'passage'},
         element('p', {},
             element('strong', {}, `${passage.time ?? '--:--:--'} ${who}`),
-            passage.ignored ? ' ' : ` - ${direction} `,
+            ` - ${direction} `,
             element('span', {className: 'muted'},
                 `(chip ${passage.chip_number ?? passage.chip}, code ${passage.code}${record})`)));
     // the direction bytes of other records mean nothing: only those of a pet calibrate them

@@ -1788,9 +1788,14 @@ static void handle_long_report(flap_t *f, const uint8_t *b, size_t n, flap_time_
             }
         }
         int slot = flap_passage_slot(f, p), dir = flap_passage_dir(f, p);
-        flog(f, "Passage %u (record %u): chip %02x%02x%02x%02x%02x%02x code %02x%02x, pet %d, %s",
+        char who[12] = "no chip";
+        if (slot != FLAP_NOT_A_PET) snprintf(who, sizeof who, "pet %d", slot);
+        flog(f, "Passage %u (record %u): chip %02x%02x%02x%02x%02x%02x code %02x%02x, %s, %s",
              (unsigned)p->id, pos + 1u, p->chip[0], p->chip[1], p->chip[2], p->chip[3], p->chip[4], p->chip[5],
-             p->code[0], p->code[1], slot, dir < 0 ? "no direction" : flap_dir_name(dir));
+             p->code[0], p->code[1], who, dir < 0 ? "no direction" : flap_dir_name(dir));
+        // a record without a chip follows most passages and tells nothing of the pets: it is
+        // kept to recognise its repetitions, and only goes to the log
+        if (slot == FLAP_NOT_A_PET) continue;
         publish(f, FLAP_PUB_PASSAGE, slot);
         apply_passage(f, p, t);
     }
