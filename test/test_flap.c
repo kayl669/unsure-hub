@@ -924,6 +924,64 @@ static void test_records_without_chip_move_nobody_and_reset(void)
     CHECK(f.dirty && flap_passage_slot(&f, newest(&f)) == 0 && flap_passage_dir(&f, &f.passages[0]) == -1);
 }
 
+// The calibration is the key of the direction bytes: a pet which did not go through is read too.
+static void test_calibration_reads_a_pet_which_stays(void)
+{
+    flap_t f = make_numbered();
+    send_pets_and_blank(&f, 1, 0x60);
+    CHECK(flap_label_passage(&f, 1, FLAP_DIR_OUT));
+    send_one(&f, 4, MILO, 0x60, 60000);
+    CHECK(spy.events == 1 && f.st.location[1] == FLAP_LOC_OUTSIDE);
+    CHECK(!flap_label_passage(&f, 4, FLAP_DIR_IN));        // already read
+
+    // read on the outside, it did not come in: it stays there, and the event tells it
+    const record_t outside = { 5, MILO, 0x62, 0x41 };
+    send_long(&f, &outside, 1, at(14, 2, 0), 120000);
+    CHECK(flap_passage_dir(&f, newest(&f)) == FLAP_DIR_STAYED_OUT);
+    CHECK(spy.events == 2 && f.st.location[1] == FLAP_LOC_OUTSIDE);
+    CHECK(f.st.last_event.slot == 2 && f.st.last_event.dir == FLAP_DIR_STAYED_OUT);
+    char text[80];
+    flap_format_event(&f, &f.st.last_event, text, sizeof text);
+    CHECK(strstr(text, "Milo did not come in"));
+    CHECK(!flap_label_passage(&f, 5, FLAP_DIR_OUT));       // it must not calibrate
+    // read on the inside, it did not go out
+    const record_t inside = { 6, LUNA, 0x62, 0x40 };
+    send_long(&f, &inside, 1, at(14, 3, 0), 180000);
+    CHECK(spy.events == 3 && f.st.last_event.slot == 1 && f.st.last_event.dir == FLAP_DIR_STAYED_IN);
+    flap_format_event(&f, &f.st.last_event, text, sizeof text);
+    CHECK(strstr(text, "Luna did not go out"));
+    CHECK(f.st.location[0] == FLAP_LOC_UNKNOWN);           // still where it was
+
+    // the value of a record without a chip tells nothing
+    send_one(&f, 7, MILO, 0x62, 240000);                   // 02 02
+    CHECK(flap_passage_dir(&f, newest(&f)) == -1 && spy.events == 3);
+    // another one is read as well: nothing is left to tell
+    send_one(&f, 8, MILO, 0x64, 300000);                   // 04 04
+    CHECK(flap_passage_dir(&f, newest(&f)) == FLAP_DIR_NOT_THROUGH && spy.events == 4);
+    CHECK(f.st.location[1] == FLAP_LOC_OUTSIDE && !flap_label_passage(&f, 8, FLAP_DIR_OUT));
+}
+
+// A pet read without going through tells the calibration as well, from either side.
+static void test_calibration_told_by_a_pet_which_stays(void)
+{
+    const struct { int out1; flap_dir_t dir; } told[] = {
+        { 0x40, FLAP_DIR_STAYED_IN }, { 0x41, FLAP_DIR_STAYED_OUT },
+    };
+    for (int i = 0; i < 2; i++) {
+        flap_t f = make_numbered();
+        send_pets_and_blank(&f, 1, 0x60);                  // going out is 60 40
+        const record_t stay = { 4, MILO, 0x62, told[i].out1 };
+        send_long(&f, &stay, 1, at(14, 1, 0), 60000);
+        CHECK(flap_passage_dir(&f, newest(&f)) == -1);
+        CHECK(!flap_label_passage(&f, 4, FLAP_DIR_NOT_THROUGH));
+        CHECK(flap_label_passage(&f, 4, told[i].dir));
+        CHECK(flap_passage_dir(&f, newest(&f)) == (int)told[i].dir);
+        CHECK(flap_passage_dir(&f, &f.passages[0]) == FLAP_DIR_OUT);
+        send_one(&f, 5, MILO, 0x61, 120000);
+        CHECK(spy.events == 1 && f.st.location[1] == FLAP_LOC_INSIDE);
+    }
+}
+
 static void test_calibration_belongs_to_a_session_and_survives_reboots(void)
 {
     flap_t f = make_numbered();
@@ -1785,11 +1843,11 @@ static void test_records_passages_move_pets_without_calibration(void)
     const int moves = spy.pet_publishes;
     feed_passage(&f, 6, MILO, 0x0200, 30000);
     CHECK(spy.events == 4 && spy.pet_publishes == moves && f.st.location[1] == FLAP_LOC_OUTSIDE);
-    CHECK(newest(&f)->dir_read && flap_passage_dir(&f, newest(&f)) == -1);
-    CHECK(f.st.last_event.slot == 2 && f.st.last_event.dir == FLAP_DIR_NOT_THROUGH);
+    CHECK(newest(&f)->dir_read && flap_passage_dir(&f, newest(&f)) == FLAP_DIR_STAYED_IN);
+    CHECK(f.st.last_event.slot == 2 && f.st.last_event.dir == FLAP_DIR_STAYED_IN);
     char text[80];
     flap_format_event(&f, &f.st.last_event, text, sizeof text);
-    CHECK(strstr(text, "Milo did not go through"));
+    CHECK(strstr(text, "Milo did not go out"));
 
     // nothing to tell about a direction which is read
     CHECK(!flap_label_passage(&f, newest(&f)->id, FLAP_DIR_OUT) && !f.st.calib.out_known);
@@ -1997,6 +2055,8 @@ int main(void)
     test_long_report_labelled_when_coming_in();
     test_long_report_repeats_and_second_record();
     test_records_without_chip_move_nobody_and_reset();
+    test_calibration_reads_a_pet_which_stays();
+    test_calibration_told_by_a_pet_which_stays();
     test_calibration_belongs_to_a_session_and_survives_reboots();
     test_chip_numbers_parsing();
     test_chips_recognised_by_number();

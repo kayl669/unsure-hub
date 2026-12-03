@@ -58,9 +58,11 @@ typedef enum { FLAP_LOC_UNKNOWN, FLAP_LOC_INSIDE, FLAP_LOC_OUTSIDE } flap_locati
 typedef enum {
     FLAP_ACCESS_OUTDOOR, FLAP_ACCESS_INDOOR, FLAP_ACCESS_KEEP_OUT, FLAP_ACCESS_LOCKED, FLAP_ACCESS_COUNT
 } flap_pet_access_t;
-// The last one is told by a flap using records, whichever side the pet stayed on.
+// The last three are told by a flap using records: a pet it read and which did not go
+// through, whichever side, then read inside or outside. Stored: new values go at the end.
 typedef enum {
-    FLAP_DIR_IN, FLAP_DIR_OUT, FLAP_DIR_TRIED_OUT, FLAP_DIR_LOOKED_IN, FLAP_DIR_NOT_THROUGH
+    FLAP_DIR_IN, FLAP_DIR_OUT, FLAP_DIR_TRIED_OUT, FLAP_DIR_LOOKED_IN, FLAP_DIR_NOT_THROUGH,
+    FLAP_DIR_STAYED_IN, FLAP_DIR_STAYED_OUT
 } flap_dir_t;
 typedef enum { FLAP_CURFEW_UNKNOWN, FLAP_CURFEW_OPEN, FLAP_CURFEW_LOCKED } flap_curfew_t;
 
@@ -133,7 +135,7 @@ typedef struct {
     char time[9];           // reception, local "HH:MM:SS"
     bool applied;           // already moved its pet
     bool dir_read;          // the command key read its direction: no calibration is used
-    int8_t dir;             // then FLAP_DIR_IN, FLAP_DIR_OUT, or -1 if no pet went through
+    int8_t dir;             // then as flap_passage_dir, -1 for a record without a chip
 } flap_passage_t;
 
 // The key of the chip bytes, per record position.
@@ -318,13 +320,15 @@ void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms);
 int flap_passage_slot(const flap_t *f, const flap_passage_t *p);
 // The chip number of a passage, all zero without a chip. False until the key is found.
 bool flap_passage_number(const flap_t *f, const flap_passage_t *p, uint8_t number[FLAP_CHIP_LEN]);
-// FLAP_DIR_IN or FLAP_DIR_OUT, -1 if the record says neither or cannot be read: the command
-// key reads the first record of a report, the others need to be calibrated.
+// What a passage tells: FLAP_DIR_IN, FLAP_DIR_OUT, or for a pet which did not go through
+// FLAP_DIR_STAYED_IN, FLAP_DIR_STAYED_OUT, or FLAP_DIR_NOT_THROUGH for another value. -1 for
+// a record without a chip, or if it cannot be read: the command key reads the first record
+// of a report, the others need to be calibrated.
 int flap_passage_dir(const flap_t *f, const flap_passage_t *p);
-// Tells that a recent passage was a pet going out (FLAP_DIR_OUT) or coming in
-// (FLAP_DIR_IN), which calibrates the direction of its position. Applies to the next ones.
-// Only for a passage whose chip is that of a pet and whose direction cannot be read. False
-// otherwise, or if the passage is no longer kept.
+// Tells what a pet did on a recent passage, FLAP_DIR_OUT, FLAP_DIR_IN, FLAP_DIR_STAYED_IN or
+// FLAP_DIR_STAYED_OUT, which calibrates the direction of its position: the following
+// passages are read, whatever they tell. Only for a passage whose chip is that of a pet and
+// whose direction cannot be read. False otherwise, or if the passage is no longer kept.
 bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir);
 // Forgets every direction and chip key.
 void flap_reset_calibration(flap_t *f);

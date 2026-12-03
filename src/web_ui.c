@@ -644,7 +644,8 @@ static esp_err_t pet_post(httpd_req_t *r)
     return back_to_status(r);
 }
 
-// Form fields: action = "reset", or id with action = "out" or "in".
+// Form fields: action = "reset", or id with action = "out", "in", "not-out" (read inside, it
+// did not go out) or "not-in" (read outside, it did not come in).
 static esp_err_t passage_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
@@ -655,10 +656,18 @@ static esp_err_t passage_post(httpd_req_t *r)
     form_get(body, "id", id_text, sizeof id_text, &too_long);
     form_get(body, "action", action, sizeof action, &too_long);
     uint32_t id = strtoul(id_text, NULL, 10);
-    if (!strcmp(action, "reset")) {
+    static const struct { const char *action; flap_dir_t dir; } told[] = {
+        { "out", FLAP_DIR_OUT }, { "in", FLAP_DIR_IN },
+        { "not-out", FLAP_DIR_STAYED_IN }, { "not-in", FLAP_DIR_STAYED_OUT },
+    };
+    int dir = -1;
+    for (size_t i = 0; i < sizeof told / sizeof told[0]; i++) {
+        if (!strcmp(action, told[i].action)) dir = told[i].dir;
+    }
+    if (!too_long && !strcmp(action, "reset")) {
         bridge_reset_calibration();
-    } else if (id && (!strcmp(action, "out") || !strcmp(action, "in"))) {
-        bridge_label_passage(id, action[0] == 'o');
+    } else if (!too_long && id && dir >= 0) {
+        bridge_label_passage(id, (flap_dir_t)dir);
     } else {
         return message(r, "400 Bad Request", "Invalid request", "Choose a direction.", 0);
     }

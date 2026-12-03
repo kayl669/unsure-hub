@@ -75,6 +75,8 @@ const char *flap_dir_name(int dir)
     case FLAP_DIR_OUT:       return "out";
     case FLAP_DIR_TRIED_OUT: return "tried to go out";
     case FLAP_DIR_LOOKED_IN: return "looked in";
+    case FLAP_DIR_STAYED_IN: return "did not go out";
+    case FLAP_DIR_STAYED_OUT: return "did not come in";
     default:                 return "did not go through";
     }
 }
@@ -1527,16 +1529,35 @@ int flap_passage_slot(const flap_t *f, const flap_passage_t *p)
     return is_blank(number) ? FLAP_NOT_A_PET : slot_of_number(f, number);
 }
 
+// The direction bytes of a passage in the clear (REC_WENT_OUT...), from the calibration of
+// its position: going out is zero, so what was received then is their key. False without it.
+static bool calibrated_way(const flap_t *f, const flap_passage_t *p, unsigned *way)
+{
+    const flap_calib_t *c = &f->st.calib;
+    if (memcmp(c->hdr, p->hdr, 2) || !(c->out_known & BIT_(p->pos))) return false;
+    const uint8_t *out = c->out[p->pos];
+    *way = (unsigned)((p->code[0] ^ out[0]) << 8 | (p->code[1] ^ out[1]));
+    return true;
+}
+
+// What direction bytes in the clear tell, -1 for a record without a chip: another value
+// still tells that the pet did not go through.
+static int dir_of_way(unsigned way)
+{
+    switch (way) {
+    case REC_WENT_OUT:   return FLAP_DIR_OUT;
+    case REC_CAME_IN:    return FLAP_DIR_IN;
+    case REC_STAYED_IN:  return FLAP_DIR_STAYED_IN;
+    case REC_STAYED_OUT: return FLAP_DIR_STAYED_OUT;
+    default:             return (way & 0xff) == REC_NO_CHIP ? -1 : FLAP_DIR_NOT_THROUGH;
+    }
+}
+
 int flap_passage_dir(const flap_t *f, const flap_passage_t *p)
 {
     if (p->dir_read) return p->dir;
-    const flap_calib_t *c = &f->st.calib;
-    if (memcmp(c->hdr, p->hdr, 2) || !(c->out_known & BIT_(p->pos))) return -1;
-    const uint8_t *out = c->out[p->pos];
-    if (p->code[0] == out[0] && p->code[1] == out[1]) return FLAP_DIR_OUT;
-    // coming in only differs from going out by the lowest bit, whatever the key
-    if (p->code[0] == (out[0] ^ 1) && p->code[1] == (out[1] ^ 1)) return FLAP_DIR_IN;
-    return -1;
+    unsigned way;
+    return calibrated_way(f, p, &way) ? dir_of_way(way) : -1;
 }
 
 static bool is_pet(int slot)
@@ -1584,16 +1605,22 @@ static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN])
 bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir)
 {
     const flap_passage_t *p = passage_by_id(f, id);
-    // other records have direction bytes that mean nothing: they must not calibrate
-    if (!p || p->dir_read || !is_pet(flap_passage_slot(f, p)) || (dir != FLAP_DIR_IN && dir != FLAP_DIR_OUT)) {
-        return false;
+    unsigned way;
+    switch (dir) {
+    case FLAP_DIR_OUT:        way = REC_WENT_OUT; break;
+    case FLAP_DIR_IN:         way = REC_CAME_IN; break;
+    case FLAP_DIR_STAYED_IN:  way = REC_STAYED_IN; break;
+    case FLAP_DIR_STAYED_OUT: way = REC_STAYED_OUT; break;
+    default:                  return false;
     }
+    // other records have direction bytes that mean nothing: they must not calibrate
+    if (!p || flap_passage_dir(f, p) >= 0 || !is_pet(flap_passage_slot(f, p))) return false;
     flap_calib_t *c = calib_for(f, p);
-    uint8_t flip = dir == FLAP_DIR_IN;
-    c->out[p->pos][0] = p->code[0] ^ flip;
-    c->out[p->pos][1] = p->code[1] ^ flip;
+    // going out is zero: its value is the key of the direction bytes
+    c->out[p->pos][0] = p->code[0] ^ (uint8_t)(way >> 8);
+    c->out[p->pos][1] = p->code[1] ^ (uint8_t)way;
     c->out_known |= (uint8_t)BIT_(p->pos);
-    flog(f, "Passage %u was going %s: direction of record %u calibrated", (unsigned)id, flap_dir_name(dir),
+    flog(f, "Passage %u told as %s: direction of record %u calibrated", (unsigned)id, flap_dir_name(dir),
          p->pos + 1u);
     return true;
 }
@@ -1794,15 +1821,15 @@ int flap_add_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], const char *nam
     return slot;
 }
 
-// Moves the pet of a passage, once, if its chip and direction are known. A direction which
-// is read and is neither in nor out leaves it where it was, and the event tells it.
+// Moves the pet of a passage, once, if its chip and direction are known. A pet which did not
+// go through stays where it was, and the event tells it.
 static void apply_passage(flap_t *f, flap_passage_t *p, flap_time_t t)
 {
     int slot = flap_passage_slot(f, p), dir = flap_passage_dir(f, p);
-    if (p->dir_read && dir < 0) dir = FLAP_DIR_NOT_THROUGH;
     if (p->applied || !is_pet(slot) || dir < 0) return;
     p->applied = true;
-    emit_pet(f, t, (flap_dir_t)dir, slot, "", p->dir_read);
+    // read with the command key or the calibration: nothing is inferred
+    emit_pet(f, t, (flap_dir_t)dir, slot, "", true);
 }
 
 // The flap repeats a report until it is satisfied: a record counts once.
@@ -1836,7 +1863,7 @@ static void handle_long_report(flap_t *f, const uint8_t *b, size_t n, flap_time_
         format_time(p->time, t);
         int way = pos ? -1 : first_way;
         p->dir_read = way >= 0;
-        p->dir = way == REC_WENT_OUT ? FLAP_DIR_OUT : way == REC_CAME_IN ? FLAP_DIR_IN : -1;
+        p->dir = way < 0 ? -1 : dir_of_way((unsigned)way);
         note_chip(f, p);
         // With the command key, only what is read tells a record without a chip, as
         // comparing values may take a pet passing often for it

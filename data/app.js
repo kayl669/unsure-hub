@@ -181,12 +181,12 @@ function showChips(id, chips, label) {
     list.replaceChildren(...chips.map(chip => chipRow(chip, label)));
 }
 
-// A passage of the flap, with buttons telling its direction where the hub cannot read it.
+// A passage of the flap, with a list telling its direction where the hub cannot read it.
 function passageRow(passage) {
     const who = passage.pet ?? 'Unknown chip';
     const record = passage.record > 1 ? `, record ${passage.record}` : '';
     const direction = {in: 'came in', out: 'went out'}[passage.direction]
-        ?? (passage.direction_read ? 'did not go through' : 'direction unknown');
+        ?? passage.direction ?? 'direction unknown';
     const row = element('div', {className: 'passage'},
         element('p', {},
             element('strong', {}, `${passage.time ?? '--:--:--'} ${who}`),
@@ -194,12 +194,15 @@ function passageRow(passage) {
             element('span', {className: 'muted'},
                 `(chip ${passage.chip_number ?? passage.chip}, code ${passage.code}${record})`)));
     // the direction bytes of other records mean nothing: only those of a pet calibrate them
-    if (passage.slot && !passage.direction_read) {
-        const button = (value, label) => element('button',
-            {type: 'submit', name: 'action', value, className: 'btn btn-light btn-small'}, label);
+    if (passage.slot && !passage.direction) {
+        const option = (value, label) => element('option', {value}, label);
         row.append(element('form', {method: 'POST', action: '/passage'},
             element('input', {type: 'hidden', name: 'id', value: passage.id}),
-            button('out', 'It went out'), button('in', 'It came in')));
+            element('select', {name: 'action', required: true, ariaLabel: 'What the pet did'},
+                element('option', {value: '', selected: true, disabled: true}, 'What did it do?'),
+                option('out', 'It went out'), option('in', 'It came in'),
+                option('not-out', 'It did not go out'), option('not-in', 'It did not come in')),
+            element('button', {type: 'submit', className: 'btn btn-light btn-small'}, 'Set')));
     }
     return row;
 }
@@ -217,11 +220,12 @@ function showCalibration(calibration) {
 
 let shownPassages = '';
 
-// Rebuilt only on a change, and never while a button is being pressed.
+// Rebuilt only on a change, and never while a direction is being told.
 function showPassages(s) {
     const list = document.getElementById('passages');
     const content = JSON.stringify(s.passages);
-    if (content === shownPassages || list.contains(document.activeElement)) return;
+    const chosen = [...list.querySelectorAll('select')].some(select => select.value);
+    if (content === shownPassages || chosen || list.contains(document.activeElement)) return;
     shownPassages = content;
     if (s.passages.length) list.replaceChildren(...s.passages.map(passageRow));
     else list.textContent = 'Nothing since the hub started';

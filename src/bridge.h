@@ -23,7 +23,7 @@ void bridge_on_frame(const uint8_t *p, int n);
 void bridge_on_hub_frame(const uint8_t *p, int n);
 void bridge_on_tx(bool acked);
 // Calibration of the passages of long reports, see flap_label_passage.
-void bridge_label_passage(uint32_t passage, bool going_out);
+void bridge_label_passage(uint32_t passage, flap_dir_t dir);
 void bridge_reset_calibration(void);
 // Adds the pet of a chip number read from the flap, see flap_add_pet.
 void bridge_add_pet(const uint8_t number[FLAP_CHIP_LEN], const char *name);

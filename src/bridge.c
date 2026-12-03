@@ -218,7 +218,6 @@ cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
     cJSON_AddNumberToObject(o, "slot", slot);
     add_opt_str(o, "pet", name);
     add_opt_str(o, "direction", dir < 0 ? NULL : flap_dir_name(dir));
-    cJSON_AddBoolToObject(o, "direction_read", p->dir_read);
     uint8_t number[FLAP_CHIP_LEN];
     char text[FLAP_CHIP_TEXT] = "";
     if (flap_passage_number(f, p, number)) flap_format_chip(number, text);
@@ -665,11 +664,11 @@ void bridge_on_tx(bool acked)
 }
 
 // MSG_PASSAGE_DIR: the passage id followed by the direction.
-void bridge_label_passage(uint32_t passage, bool going_out)
+void bridge_label_passage(uint32_t passage, flap_dir_t dir)
 {
     uint8_t data[sizeof passage + 1];
     memcpy(data, &passage, sizeof passage);
-    data[sizeof passage] = going_out ? FLAP_DIR_OUT : FLAP_DIR_IN;
+    data[sizeof passage] = (uint8_t)dir;
     post(MSG_PASSAGE_DIR, data, sizeof data);
 }
 

@@ -33,6 +33,10 @@
 // direction of a passage
 #define REC_WENT_OUT     0x0000
 #define REC_CAME_IN      0x0101
+// a pet read at the flap which did not go through: looking out, or kept in
+#define REC_STAYED_IN    0x0200
+// looking in, or kept out
+#define REC_STAYED_OUT   0x0201
 #define REC_NO_CHIP      0x02     // its low byte in every record seen without a chip
 
 // the target of the settings of the flap itself, and the byte ending them
