@@ -143,6 +143,22 @@ function showCurfew(s, ready) {
     document.getElementById('curfew-note').hidden = false;
 }
 
+// What rec_read_curfew made of the flap's own curfew memory, last time it was asked for and
+// decoded that far: usually nothing, since even the command key stops short of its entries.
+function showCurfewMemory(s) {
+    const box = document.getElementById('curfew-read-result');
+    if (!s.curfew_memory) { box.replaceChildren(); box.hidden = true; return; }
+    const hhmm = t => t ? `${t.hour_mod8}:${String(t.minute).padStart(2, '0')} (hour mod 8)` : 'not reached';
+    const title = text => element('th', {}, text);
+    const rows = s.curfew_memory.map((w, i) => element('tr', {},
+        element('td', {}, String(i)), element('td', {}, hhmm(w.start)), element('td', {}, hhmm(w.end)),
+        element('td', {}, w.on === null ? '-' : w.on ? 'on' : 'off')));
+    box.replaceChildren(element('table', {className: 'pets'},
+        element('thead', {}, element('tr', {}, title('Window'), title('Start'), title('End'), title('State'))),
+        element('tbody', {}, ...rows)));
+    box.hidden = false;
+}
+
 document.getElementById('curfew-table').addEventListener('click', event => {
     if (!event.target.classList.contains('clear')) return;
     event.target.closest('tr').querySelectorAll('input').forEach(input => { input.value = ''; });
@@ -188,6 +204,9 @@ function showControls(s) {
     document.getElementById('time-button').disabled = !s.command_key?.ready;
     document.getElementById('time-offset').disabled = !s.command_key?.ready;
     setText('time-state', s.time_set ?? 'sends what the other hub sends: UTC, no time zone');
+    document.getElementById('curfew-read-controls').hidden = !s.command_key;
+    document.getElementById('curfew-read-button').disabled = !s.command_key?.ready;
+    showCurfewMemory(s);
     document.getElementById('curfew-clear-controls').hidden = !s.command_key;
     document.getElementById('curfew-clear-button').disabled = !s.command_key?.ready;
     const clock = s.record_clock;

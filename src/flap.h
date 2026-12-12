@@ -299,6 +299,13 @@ typedef struct {
         uint16_t number, acked; // the request, the last record of the flap acknowledged
         int64_t deadline_ms;
     } probe;
+    struct {                    // rec_read_curfew's result of the last report answering a
+        // state request of type REC_CURFEW: what the flap keeps of its own curfew, as far as
+        // the key of this hub reaches it -- not saved, and stale once the session rotates
+        bool got;                // a curfew record answered, even if nothing of it was read
+        rec_curfew_entry_t entries[4];
+        uint8_t reach[4];        // rec_read_curfew's reach for each
+    } curfew_read;
     struct {                    // clearing the curfew a flap using records keeps itself: only to
         // get an echo long enough for a capture to solve the deep key (rec_solve_further);
         // nothing of its own is kept, see the log

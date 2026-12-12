@@ -375,6 +375,35 @@ static cJSON *status_json(const bridge_status_t *s)
     } else {
         cJSON_AddNullToObject(curfew, "flap");
     }
+    if (f->curfew_read.got) {    // rec_read_curfew's result of the last state 0x12 answered
+        cJSON *mem = cJSON_AddArrayToObject(o, "curfew_memory");
+        for (int i = 0; i < 4; i++) {
+            const rec_curfew_entry_t *e = &f->curfew_read.entries[i];
+            uint8_t reach = f->curfew_read.reach[i];
+            cJSON *w = cJSON_CreateObject();
+            cJSON_AddNumberToObject(w, "reach", reach);
+            if (reach >= 2) {
+                // the hour here is only known to within a multiple of 8 (docs/PROTOCOL.md)
+                cJSON *start = cJSON_AddObjectToObject(w, "start");
+                cJSON_AddNumberToObject(start, "hour_mod8", e->start_hour);
+                cJSON_AddNumberToObject(start, "minute", e->start_min);
+            } else {
+                cJSON_AddNullToObject(w, "start");
+            }
+            if (reach >= 6) {
+                cJSON *end = cJSON_AddObjectToObject(w, "end");
+                cJSON_AddNumberToObject(end, "hour_mod8", e->end_hour);
+                cJSON_AddNumberToObject(end, "minute", e->end_min);
+            } else {
+                cJSON_AddNullToObject(w, "end");
+            }
+            if (reach >= 9) cJSON_AddBoolToObject(w, "on", e->on);
+            else cJSON_AddNullToObject(w, "on");
+            cJSON_AddItemToArray(mem, w);
+        }
+    } else {
+        cJSON_AddNullToObject(o, "curfew_memory");
+    }
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
         cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f));
@@ -839,7 +868,8 @@ static esp_err_t command_post(httpd_req_t *r)
     } else if (form_get(body, "chips", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
     } else if (form_get(body, "curfew_memory", value, sizeof value, &too_long)) {
-        if ((ok = !strcmp(value, "clear"))) bridge_clear_curfew_memory();
+        if (!strcmp(value, "clear")) { ok = true; bridge_clear_curfew_memory(); }
+        else if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
     } else if (form_get(body, "time", value, sizeof value, &too_long)) {
         char offset_text[8] = "";
         form_get(body, "offset", offset_text, sizeof offset_text, &too_long);

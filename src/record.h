@@ -188,6 +188,41 @@ void rec_build_time(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t 
 // correct for the keystream known here. Overwrites the current curfew of the flap either way.
 void rec_build_curfew_clear(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t out[REC_CURFEW_LEN]);
 
+// One of the four windows of a curfew, as rec_build_curfew places them: see its own comment for
+// what end_hour and start_hour actually get written, and for why sending the result still will
+// not reliably set this on the flap.
+typedef struct {
+    uint8_t start_hour, start_min;    // 0..23, 0..59
+    uint8_t end_hour, end_min;
+    bool on;                          // the window locks the flap (3) or is unused (6)
+} rec_curfew_entry_t;
+
+// A full curfew write, placing the hour and the minute of every window's start and end exactly
+// as docs/PROTOCOL.md's "How a full curfew command is built" gives them -- except the hour,
+// which that method only ever read to within a multiple of 8 (the constant K of its complement
+// K - hour was never read: it needs bytes past the command key). Written here assuming K = 8, so
+// start_hour and end_hour only reach the flap mod 8: hour 3 and hour 11 are sent identically.
+// Bytes +2, +3, +6 and +7 of a window, and 14..21 of the header, are never seen to move in any
+// pair of commands captured and are set to zero here, not read from a real command.
+// This still does not reliably set a curfew on the flap: see rec_build_curfew_clear's comment.
+// The checksum here is correct for the plain bytes above, not for what the flap decodes them as
+// with its own keystream past byte 24, which this hub does not have.
+void rec_build_curfew(const rec_key_t *key, uint16_t number, int64_t utc,
+                       const rec_curfew_entry_t entries[4], uint8_t out[REC_CURFEW_LEN]);
+
+// The curfew record of a report of the session (the answer to a state request of type
+// REC_CURFEW, 0x12), found by walking the report's records from byte 6 (each a length then a
+// type, the length counted from the type byte to the end of that record) until one of that
+// type turns up or k runs out. k is the keystream of the session as far as it is known, k_reach
+// how far (REC_KEY_LEN for a plain rec_key_t, further for a rec_deep_key_t from
+// rec_solve_further): false if no curfew record was found within that reach, true and
+// entries_reach[N] set to how many of entry N's 9 bytes were decoded (0, or at least 2 for the
+// start, 6 for the start and the end, 9 for the state too) otherwise -- the command key alone
+// (REC_KEY_LEN) never reaches a report's entries at all, so entries_reach is all zero with it;
+// an entry's start_hour or end_hour, like rec_build_curfew's own, is only known mod 8.
+bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
+                      rec_curfew_entry_t entries[4], uint8_t entries_reach[4]);
+
 // The time as the flap writes it: little endian year-2000:6, month:4, day:5, hour:5,
 // minute:6, second:6, in UTC.
 void rec_pack_time(int64_t utc, uint8_t out[4]);

@@ -1203,6 +1203,40 @@ static bool describe_report(const flap_t *f, const uint8_t *b, size_t n, uint8_t
     return true;
 }
 
+// The curfew record of a report answering a state request of type REC_CURFEW, decoded as far
+// as the command key reaches, or further with a deep key already solved (rec_solve_further)
+// for this same session -- usually nothing of it either way, both falling short of byte 35.
+static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
+{
+    const rec_key_t *key = &f->st.records.key;
+    const uint8_t *k = key->k;
+    size_t reach = REC_KEY_LEN;
+    if (f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1]) {
+        k = f->deep.key.k;
+        reach = f->deep.key.reach;
+    }
+    if (!rec_read_curfew(k, reach, b, n, f->curfew_read.entries, f->curfew_read.reach)) return;
+    f->curfew_read.got = true;
+    f->dirty = true;
+    char line[200] = "";
+    size_t at = 0;
+    for (int i = 0; i < 4 && at + 4 < sizeof line; i++) {
+        uint8_t r = f->curfew_read.reach[i];
+        const rec_curfew_entry_t *e = &f->curfew_read.entries[i];
+        at += (size_t)snprintf(line + at, sizeof line - at, "%s%d: ", i ? ", " : "", i);
+        if (r >= 6) {
+            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u-%u:%02u (hour mod 8) %s",
+                                   e->start_hour, e->start_min, e->end_hour, e->end_min, e->on ? "on" : "off");
+        } else if (r >= 2) {
+            at += (size_t)snprintf(line + at, sizeof line - at, "%u:%02u (hour mod 8), end not reached",
+                                   e->start_hour, e->start_min);
+        } else {
+            at += (size_t)snprintf(line + at, sizeof line - at, "not reached");
+        }
+    }
+    flog(f, "CURFEW MEMORY: %s", line);
+}
+
 // Logs a report heard while a state was asked for, and acknowledges its record.
 static void probe_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms)
 {
@@ -1210,6 +1244,7 @@ static void probe_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms)
     char text[160];
     if (!describe_report(f, b, n, p, text, sizeof text)) return;
     flog(f, "STATE: %s", text);
+    if (f->probe.type == REC_CURFEW) probe_curfew(f, b, n);
     uint16_t record = (uint16_t)(p[10] << 8 | p[9]);
     if (p[7] == 0 || record == f->probe.acked || !f->utc) return;     // an acknowledgement needs none
     uint8_t frame[REC_ACK_LEN];

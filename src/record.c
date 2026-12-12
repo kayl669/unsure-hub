@@ -394,6 +394,91 @@ void rec_build_curfew_clear(const rec_key_t *key, uint16_t number, int64_t utc, 
     out[5] = key->raw5;
 }
 
+// +0/+1 of a start, or +4/+5 of an end: minute & 3 in bits 6-7 of the first byte, (hour + 7) mod
+// 8 in bits 4-6 of the second, minute >> 2 in bits 0-3 of the second -- see rec_build_curfew.
+static void pack_curfew_time(uint8_t hour, uint8_t minute, uint8_t out[2])
+{
+    out[0] = (uint8_t)((minute & 3) << 6);
+    out[1] = (uint8_t)((((hour + 7) % 8) << 4) | (minute >> 2 & 0x0f));
+}
+
+void rec_build_curfew(const rec_key_t *key, uint16_t number, int64_t utc,
+                       const rec_curfew_entry_t entries[4], uint8_t out[REC_CURFEW_LEN])
+{
+    uint8_t p[REC_CURFEW_LEN] = { 0 };
+    p[4] = REC_CURFEW_LEN - 2;
+    p[6] = REC_CURFEW;
+    p[8] = (uint8_t)number;
+    p[9] = (uint8_t)(number >> 8);
+    rec_pack_time(utc, p + 10);
+    // p[14..21]: never seen to move in a real command, left zero
+    for (int i = 0; i < 4; i++) {
+        uint8_t *e = p + 22 + i * 9;
+        pack_curfew_time(entries[i].start_hour, entries[i].start_min, e + 0);
+        pack_curfew_time(entries[i].end_hour, entries[i].end_min, e + 4);
+        e[8] = entries[i].on ? 3 : 6;
+    }
+    uint8_t x = CHECK;
+    for (size_t i = 4; i < REC_CURFEW_LEN - 1; i++) {
+        if (i != 5) x ^= p[i];
+    }
+    p[REC_CURFEW_LEN - 1] = x;
+    out[0] = 0x01;
+    out[1] = 0;
+    out[2] = key->hdr[0] ^ 0x07;
+    out[3] = key->hdr[1];
+    for (size_t i = 4; i < REC_CURFEW_LEN; i++) out[i] = p[i] ^ (i < REC_KEY_LEN ? key->k[i] : 0);
+    out[5] = key->raw5;
+}
+
+// The reverse of pack_curfew_time: minute exact, hour only to within a multiple of 8 (the
+// complement's K is never read -- see rec_build_curfew and rec_read_curfew).
+static void unpack_curfew_time(uint8_t b0, uint8_t b1, uint8_t *hour, uint8_t *minute)
+{
+    *minute = (uint8_t)(((b1 & 0x0f) << 2) | (b0 >> 6 & 3));
+    *hour = (uint8_t)(((b1 >> 4 & 7) + 1) % 8);
+}
+
+bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
+                      rec_curfew_entry_t entries[4], uint8_t entries_reach[4])
+{
+    memset(entries, 0, 4 * sizeof *entries);
+    memset(entries_reach, 0, 4);
+    // a report is a chain of records from byte 6, each a length then a type (REC_CURFEW for a
+    // curfew), the length counted from the type byte itself to the end of that record -- the
+    // chain is walked with whatever of k reaches, usually enough for the first record or two
+    // (the answer to the state request itself is short) even when nothing of the curfew is.
+    size_t at = 6;
+    while (at + 1 < n && at + 1 < k_reach) {
+        uint8_t len = (uint8_t)(b[at] ^ k[at]);
+        size_t type_at = at + 1;
+        uint8_t type = (uint8_t)(b[type_at] ^ k[type_at]);
+        if (type == REC_CURFEW) {
+            // as for a command (rec_build_curfew): a reserved byte, the record number, the
+            // time, 8 bytes not understood, then the 4 entries, 9 bytes each
+            size_t entries_at = type_at + 16;
+            for (int i = 0; i < 4; i++) {
+                size_t base = entries_at + (size_t)i * 9;
+                size_t avail = 0;
+                while (avail < 9 && base + avail < n && base + avail < k_reach) avail++;
+                if (avail >= 2) {
+                    unpack_curfew_time((uint8_t)(b[base] ^ k[base]), (uint8_t)(b[base + 1] ^ k[base + 1]),
+                                        &entries[i].start_hour, &entries[i].start_min);
+                }
+                if (avail >= 6) {
+                    unpack_curfew_time((uint8_t)(b[base + 4] ^ k[base + 4]), (uint8_t)(b[base + 5] ^ k[base + 5]),
+                                        &entries[i].end_hour, &entries[i].end_min);
+                }
+                if (avail >= 9) entries[i].on = (b[base + 8] ^ k[base + 8]) == 3;
+                entries_reach[i] = (uint8_t)avail;
+            }
+            return true;
+        }
+        at = type_at + len;
+    }
+    return false;
+}
+
 void rec_build_ack_of(const rec_key_t *key, uint16_t record, int64_t utc, uint8_t type, uint8_t out[REC_ACK_LEN])
 {
     const uint8_t data[3] = { type, 0, 0 };

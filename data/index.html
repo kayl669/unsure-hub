@@ -140,6 +140,14 @@
                 <button type="submit" class="btn btn-light btn-small" name="capture" value="solve"
                         id="capture-solve-button" disabled>Solve</button>
             </form>
+            <form method="POST" action="/command" class="controls" id="curfew-read-controls" hidden>
+                <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="read"
+                        id="curfew-read-button" disabled>Read the curfew from the flap</button>
+                <span class="muted">Asks for state 0x12 and decodes as far as the command key, or a deep key
+                    solved for this session, reaches: usually nothing, since both stop well short of the
+                    entries (<a href="/api/status">API JSON</a>'s <code>curfew_memory</code>).</span>
+            </form>
+            <div class="table-scroll" id="curfew-read-result" hidden></div>
             <form method="POST" action="/command" class="controls" id="curfew-clear-controls" hidden>
                 <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="clear"
                         id="curfew-clear-button" disabled>Write a test curfew</button>

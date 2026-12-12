@@ -392,6 +392,44 @@ static void test_other_types_and_time_command(void)
         if (i != 5) check ^= cplain[i];
     }
     CHECK(check == 0);
+
+    // a real curfew write: one window of each entry, built then placed as docs/PROTOCOL.md's
+    // "How a full curfew command is built" gives the bytes of a start or an end
+    rec_curfew_entry_t entries[4] = {
+        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
+        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
+        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
+        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
+    };
+    uint8_t wbuilt[REC_CURFEW_LEN], wplain[REC_CURFEW_LEN];
+    rec_build_curfew(&key, 0x0c11, UTC + 30, entries, wbuilt);
+    CHECK(wbuilt[0] == 1 && wbuilt[1] == 0 && wbuilt[2] == (HDR[0] ^ 0x07) && wbuilt[3] == HDR[1]);
+    for (int i = 4; i < REC_CURFEW_LEN; i++) wplain[i] = wbuilt[i] ^ (i < REC_KEY_LEN ? stream(i) : 0);
+    CHECK(wplain[4] == REC_CURFEW_LEN - 2 && wplain[6] == REC_CURFEW && wplain[7] == 0);
+    CHECK(wplain[8] == 0x11 && wplain[9] == 0x0c);
+    for (int i = 0; i < 8; i++) CHECK(wplain[14 + i] == 0);
+    // entry 0, read exactly as flap.c's curfew_window1_hint reads a real command: minute
+    // exact, hour to within a multiple of 8
+    const uint8_t *e0 = wplain + 22;
+    unsigned minute = ((unsigned)(e0[1] & 0x0f) << 2) | (e0[0] >> 6 & 3);
+    unsigned hour_mod8 = (((unsigned)(e0[1] >> 4 & 7) + 1) % 8);
+    CHECK(minute == 5 && hour_mod8 == 1 % 8);
+    CHECK((e0[8]) == 3);                                  // on
+    // entry 1, disabled, both ends at 0:00: minute 0 is byte 0, but hour 0 is stored as
+    // (0 + 7) % 8 = 7 in the high nibble of byte 1, not 0
+    const uint8_t *e1 = wplain + 22 + 9;
+    CHECK(e1[0] == 0 && e1[1] == 0x70 && e1[4] == 0 && e1[5] == 0x70 && e1[8] == 6);
+    // entry 3's end, 12:31: minute exact, hour mod 8 the same way
+    const uint8_t *e3 = wplain + 22 + 27;
+    minute = ((unsigned)(e3[5] & 0x0f) << 2) | (e3[4] >> 6 & 3);
+    hour_mod8 = (((unsigned)(e3[5] >> 4 & 7) + 1) % 8);
+    CHECK(minute == 31 && hour_mod8 == 12 % 8);
+    CHECK(e3[8] == 3);                                     // on
+    check = 0xb9;
+    for (int i = 4; i < REC_CURFEW_LEN; i++) {
+        if (i != 5) check ^= wplain[i];
+    }
+    CHECK(check == 0);
 }
 
 static void test_first_record_told_from_a_setting_command(void)
@@ -538,6 +576,67 @@ static void test_solve_further_rejects_mismatches(void)
     CHECK(!rec_solve_further(s, 59, at + 3, r, 60, at + 5, wrong_ack_type, 18, at + 7, &key, NULL));
 }
 
+// A curfew record inside a report, as the flap answers a state request: an acknowledgement
+// record first (type 0, 11 bytes from its own type byte, as seen on a real flap), then the
+// curfew record (type 0x12, 52 bytes from its own type byte, also as seen on a real flap)
+// holding the same 4 windows and 36 bytes of entries rec_build_curfew places in a command.
+static void test_read_curfew_from_a_report(void)
+{
+    rec_key_t zero = { .valid = 1 };    // k all zero: rec_build_curfew's bytes past 24 are then its plain ones
+    rec_curfew_entry_t want[4] = {
+        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
+        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
+        { .start_hour = 2, .start_min = 30, .end_hour = 2, .end_min = 45, .on = false },
+        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
+    };
+    uint8_t cmd[REC_CURFEW_LEN];
+    rec_build_curfew(&zero, 0x0001, UTC, want, cmd);
+
+    uint8_t plain[80] = { 0 };
+    plain[6] = 11;
+    plain[7] = 0;
+    plain[18] = 52;
+    plain[19] = REC_CURFEW;
+    memcpy(plain + 35, cmd + 22, 36);
+
+    uint8_t raw[80];
+    for (size_t i = 0; i < sizeof raw; i++) raw[i] = (uint8_t)(plain[i] ^ stream((int)i));
+
+    rec_curfew_entry_t got[4];
+    uint8_t reach[4];
+
+    // the command key alone (REC_KEY_LEN) finds the record but reaches none of its entries
+    uint8_t shallow[REC_KEY_LEN];
+    for (int i = 0; i < REC_KEY_LEN; i++) shallow[i] = stream(i);
+    CHECK(rec_read_curfew(shallow, REC_KEY_LEN, raw, sizeof raw, got, reach));
+    CHECK(reach[0] == 0 && reach[1] == 0 && reach[2] == 0 && reach[3] == 0);
+
+    // a deep key reaching past the last entry reads every window back exactly (the hour only
+    // to within a multiple of 8, as rec_build_curfew itself only ever placed it)
+    uint8_t deep[80];
+    for (size_t i = 0; i < sizeof deep; i++) deep[i] = stream((int)i);
+    CHECK(rec_read_curfew(deep, sizeof deep, raw, sizeof raw, got, reach));
+    for (int i = 0; i < 4; i++) {
+        CHECK(reach[i] == 9);
+        CHECK(got[i].start_min == want[i].start_min && got[i].start_hour == want[i].start_hour % 8);
+        CHECK(got[i].end_min == want[i].end_min && got[i].end_hour == want[i].end_hour % 8);
+        CHECK(got[i].on == want[i].on);
+    }
+
+    // a reach stopping 4 bytes into entry 2 reads entries 0 and 1 in full, entry 2's start only
+    CHECK(rec_read_curfew(deep, 35 + 9 + 9 + 4, raw, sizeof raw, got, reach));
+    CHECK(reach[0] == 9 && reach[1] == 9 && reach[2] == 4 && reach[3] == 0);
+    CHECK(got[2].start_min == want[2].start_min && got[2].start_hour == want[2].start_hour % 8);
+
+    // no curfew record in reach (the report answers some other state) is reported as not found
+    uint8_t other[40] = { 0 };
+    other[6] = 11;
+    other[7] = 0x0c;             // battery, not a curfew
+    uint8_t other_raw[40];
+    for (size_t i = 0; i < sizeof other_raw; i++) other_raw[i] = (uint8_t)(other[i] ^ stream((int)i));
+    CHECK(!rec_read_curfew(deep, sizeof deep, other_raw, sizeof other_raw, got, reach));
+}
+
 int main(void)
 {
     test_pack_time();
@@ -554,6 +653,7 @@ int main(void)
     test_solve_further_from_a_curfew();
     test_solve_further_accepts_a_longer_report();
     test_solve_further_rejects_mismatches();
+    test_read_curfew_from_a_report();
     printf("All record tests passed\n");
     return 0;
 }
