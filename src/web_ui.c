@@ -12,6 +12,7 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_random.h"
+#include "esp_spiffs.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
@@ -32,14 +33,22 @@
 static const char *TAG = "web";
 static bool s_ap_mode;
 
-// ---- pages (data/, embedded in the firmware at build time) ----
+// ---- pages (data/, their own SPIFFS partition: "storage" in partitions.csv) ----
 
-#define PAGE(symbol) extern const char symbol[] asm("_binary_" #symbol "_start")
-PAGE(index_html);
-PAGE(config_html);
-PAGE(message_html);
-PAGE(style_css);
-PAGE(app_js);
+#define ASSETS_BASE "/data"
+
+// Mounts the pages' partition. Call once, before the first request (main.c).
+void web_assets_mount(void)
+{
+    esp_vfs_spiffs_conf_t conf = {
+        .base_path = ASSETS_BASE,
+        .partition_label = "storage",
+        .max_files = 3,
+        .format_if_mount_failed = true,
+    };
+    esp_err_t err = esp_vfs_spiffs_register(&conf);
+    if (err != ESP_OK) ESP_LOGE(TAG, "SPIFFS mount failed (%s)", esp_err_to_name(err));
+}
 
 // A {{NAME}} placeholder of a page and the text that replaces it.
 typedef struct {
@@ -66,16 +75,39 @@ static void send_escaped(httpd_req_t *r, const char *s)
     }
 }
 
-// Sends a page, replacing its placeholders. Values are always escaped.
-static esp_err_t send_page(httpd_req_t *r, const char *page, const var_t *vars, size_t count)
+// The whole content of a page asset (data/<name>), null-terminated so {{...}} can be found in
+// it with plain string functions. Caller frees it. NULL if the file cannot be read.
+static char *read_whole(const char *name)
 {
+    char path[48];
+    snprintf(path, sizeof path, ASSETS_BASE "/%s", name);
+    FILE *f = fopen(path, "r");
+    if (!f) return NULL;
+    fseek(f, 0, SEEK_END);
+    long len = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    char *buf = len >= 0 ? malloc((size_t)len + 1) : NULL;
+    if (buf) {
+        fread(buf, 1, (size_t)len, f);
+        buf[len] = 0;
+    }
+    fclose(f);
+    return buf;
+}
+
+// Sends a page asset (data/<name>), replacing its placeholders. Values are always escaped.
+static esp_err_t send_page(httpd_req_t *r, const char *name, const var_t *vars, size_t count)
+{
+    char *page = read_whole(name);
+    if (!page) return httpd_resp_send_err(r, HTTPD_500_INTERNAL_SERVER_ERROR, "Asset missing");
     httpd_resp_set_type(r, "text/html; charset=utf-8");
     httpd_resp_set_hdr(r, "Cache-Control", "no-store");
+    const char *p = page;
     const char *open;
-    while ((open = strstr(page, "{{")) != NULL) {
+    while ((open = strstr(p, "{{")) != NULL) {
         const char *close = strstr(open + 2, "}}");
         if (!close) break;
-        send_text(r, page, (size_t)(open - page));
+        send_text(r, p, (size_t)(open - p));
         size_t len = (size_t)(close - open - 2);
         for (size_t i = 0; i < count; i++) {
             if (strlen(vars[i].name) == len && !memcmp(vars[i].name, open + 2, len)) {
@@ -83,27 +115,38 @@ static esp_err_t send_page(httpd_req_t *r, const char *page, const var_t *vars, 
                 break;
             }
         }
-        page = close + 2;
+        p = close + 2;
     }
-    send_text(r, page, strlen(page));
+    send_text(r, p, strlen(p));
+    free(page);
     return httpd_resp_send_chunk(r, NULL, 0);
 }
 
-static esp_err_t send_asset(httpd_req_t *r, const char *type, const char *content)
+// Sends a page asset (data/<name>) as-is, streamed in chunks (no placeholder, so no need to
+// hold it all in memory at once as send_page does).
+static esp_err_t send_file(httpd_req_t *r, const char *type, const char *name)
 {
+    char path[48];
+    snprintf(path, sizeof path, ASSETS_BASE "/%s", name);
+    FILE *f = fopen(path, "r");
+    if (!f) return httpd_resp_send_err(r, HTTPD_404_NOT_FOUND, "Asset missing");
     httpd_resp_set_type(r, type);
     httpd_resp_set_hdr(r, "Cache-Control", "no-cache");    // may change with a firmware update
-    return httpd_resp_sendstr(r, content);
+    char buf[1024];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) httpd_resp_send_chunk(r, buf, (ssize_t)n);
+    fclose(f);
+    return httpd_resp_send_chunk(r, NULL, 0);
 }
 
 static esp_err_t style_get(httpd_req_t *r)
 {
-    return send_asset(r, "text/css; charset=utf-8", style_css);
+    return send_file(r, "text/css; charset=utf-8", "style.css");
 }
 
 static esp_err_t script_get(httpd_req_t *r)
 {
-    return send_asset(r, "application/javascript; charset=utf-8", app_js);
+    return send_file(r, "application/javascript; charset=utf-8", "app.js");
 }
 
 // A short message; with refresh > 0 the browser returns to "/" after that many seconds.
@@ -119,7 +162,7 @@ static esp_err_t message(httpd_req_t *r, const char *status, const char *title, 
         { "BACK_HIDDEN", refresh ? "hidden" : "" },
     };
     httpd_resp_set_status(r, status);
-    return send_page(r, message_html, vars, sizeof vars / sizeof vars[0]);
+    return send_page(r, "message.html", vars, sizeof vars / sizeof vars[0]);
 }
 
 // ---- security ----
@@ -187,14 +230,6 @@ static void add_passages(cJSON *o, const flap_t *f)
     }
 }
 
-static void add_hex(cJSON *o, const char *key, const uint8_t *bytes, size_t n)
-{
-    char text[2 * FLAP_CHIP_LEN + 1] = "";
-    for (size_t i = 0; i < n && i < FLAP_CHIP_LEN; i++) snprintf(text + 2 * i, 3, "%02x", bytes[i]);
-    cJSON_AddStringToObject(o, key, text);
-}
-
-// Like add_hex, but for a whole frame rather than a chip number.
 static void add_frame_hex(cJSON *o, const char *key, const uint8_t *bytes, size_t n)
 {
     char text[2 * CAPTURE_FRAME_MAX + 1] = "";
@@ -212,30 +247,6 @@ static void add_masked_hex(cJSON *o, const char *key, const uint8_t *bytes, size
         else memcpy(text + 2 * i, "??", 2);
     }
     cJSON_AddStringToObject(o, key, text);
-}
-
-// The directions told by the user, and the records whose chip numbers can be read.
-static void add_calibration(cJSON *o, const flap_t *f)
-{
-    const flap_calib_t *c = &f->st.calib;
-    cJSON *calibration = cJSON_AddObjectToObject(o, "calibration");
-    add_hex(calibration, "session", c->hdr, sizeof c->hdr);
-    cJSON *directions = cJSON_AddArrayToObject(calibration, "directions");
-    for (int pos = 0; pos < FLAP_LONG_RECORDS; pos++) {
-        if (!(c->out_known & (1u << pos))) continue;
-        const uint8_t in[2] = { c->out[pos][0] ^ 1, c->out[pos][1] ^ 1 };
-        cJSON *direction = cJSON_CreateObject();
-        cJSON_AddNumberToObject(direction, "record", pos + 1);
-        add_hex(direction, "out", c->out[pos], 2);
-        add_hex(direction, "in", in, 2);
-        cJSON_AddItemToArray(directions, direction);
-    }
-    // records whose chip numbers can be read, thanks to the configured numbers
-    add_hex(calibration, "key_session", f->st.chip_key.hdr, sizeof f->st.chip_key.hdr);
-    cJSON *readable = cJSON_AddArrayToObject(calibration, "readable");
-    for (int pos = 0; pos < FLAP_LONG_RECORDS; pos++) {
-        if (f->st.chip_key.known & (1u << pos)) cJSON_AddItemToArray(readable, cJSON_CreateNumber(pos + 1));
-    }
 }
 
 // The frames frozen by a capture armed on the listening page: a command of a hub, the report
@@ -404,6 +415,8 @@ static cJSON *status_json(const bridge_status_t *s)
     } else {
         cJSON_AddNullToObject(o, "curfew_memory");
     }
+    add_opt_string(o, "curfew_read_status", f->curfew_read.status);
+    add_opt_string(o, "curfew_resolve_status", f->curfew_resolve.status);
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
         cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f));
@@ -439,15 +452,7 @@ static cJSON *status_json(const bridge_status_t *s)
         flap_format_chip(numbers[i], chip);
         cJSON_AddItemToArray(fresh, cJSON_CreateString(chip));
     }
-    // those of forgotten pets, which can be added again
-    cJSON *ignored = cJSON_AddArrayToObject(o, "ignored_chips");
-    for (int i = 0; i < f->cfg.ignored_count; i++) {
-        char chip[FLAP_CHIP_TEXT];
-        flap_format_chip(f->cfg.ignored[i], chip);
-        cJSON_AddItemToArray(ignored, cJSON_CreateString(chip));
-    }
     add_passages(o, f);
-    add_calibration(o, f);
     return o;
 }
 
@@ -499,6 +504,7 @@ static esp_err_t log_get(httpd_req_t *r)
     cJSON_AddNumberToObject(ro, "last_rssi", radio.last_rssi);
     cJSON_AddNumberToObject(ro, "tx_done", radio.tx_done);
     cJSON_AddNumberToObject(ro, "tx_failed", radio.tx_failed);
+    cJSON_AddNumberToObject(ro, "tx_acked", radio.tx_acked);
     cJSON_AddNumberToObject(ro, "last_tx_us", radio.last_tx_us);
 
     cJSON *array = cJSON_AddArrayToObject(o, "lines");
@@ -530,7 +536,7 @@ static esp_err_t config_get(httpd_req_t *r);
 
 static esp_err_t root_get(httpd_req_t *r)
 {
-    return s_ap_mode ? config_get(r) : send_page(r, index_html, NULL, 0);
+    return s_ap_mode ? config_get(r) : send_page(r, "index.html", NULL, 0);
 }
 
 // ---- configuration page ----
@@ -563,7 +569,7 @@ static esp_err_t config_get(httpd_req_t *r)
         { "OTA_HINT", secret_hint(c->ota_pass[0]) },
         { "BACK_HIDDEN", s_ap_mode ? "hidden" : "" },
     };
-    return send_page(r, config_html, vars, sizeof vars / sizeof vars[0]);
+    return send_page(r, "config.html", vars, sizeof vars / sizeof vars[0]);
 }
 
 static void url_decode(const char *src, size_t len, char *dst, size_t max_len)
@@ -773,8 +779,8 @@ static esp_err_t pet_post(httpd_req_t *r)
     return back_to_status(r);
 }
 
-// Form fields: action = "reset", or id with action = "out", "in", "not-out" (read inside, it
-// did not go out) or "not-in" (read outside, it did not come in).
+// Form fields: id with action = "out", "in", "not-out" (read inside, it did not go out) or
+// "not-in" (read outside, it did not come in).
 static esp_err_t passage_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
@@ -793,13 +799,9 @@ static esp_err_t passage_post(httpd_req_t *r)
     for (size_t i = 0; i < sizeof told / sizeof told[0]; i++) {
         if (!strcmp(action, told[i].action)) dir = told[i].dir;
     }
-    if (!too_long && !strcmp(action, "reset")) {
-        bridge_reset_calibration();
-    } else if (!too_long && id && dir >= 0) {
-        bridge_label_passage(id, (flap_dir_t)dir);
-    } else {
+    if (too_long || !id || dir < 0)
         return message(r, "400 Bad Request", "Invalid request", "Choose a direction.", 0);
-    }
+    bridge_label_passage(id, (flap_dir_t)dir);
     return back_to_status(r);
 }
 
@@ -826,11 +828,12 @@ static esp_err_t location_post(httpd_req_t *r)
 
 // ---- commands to the flap (station mode only) ----
 
-// Form fields: lock = a lock mode; chips = "read"; curfew_memory = "clear", to overwrite the
-// curfew a flap using records keeps itself (for the Solve button of the listening page); time =
-// "set"; remove = a slot, to remove the chip of its pet from the flap; pet = a slot, with
-// access = an access name chosen in its list; or the curfew form: its times lock_at and
-// unlock_at, with curfew = "on" or "off" when that button was pressed.
+// Form fields: lock = a lock mode; chips = "read"; curfew_memory = "read" to read the curfew a
+// flap using records keeps itself, or "resolve" to also extend the deep key from it and rsN/reN
+// (HH:MM) and roN ("on" or absent) of window N, 0..3, the times and on/off state known some
+// other way to be the real ones; time = "set"; remove = a slot, to remove the chip of its pet
+// from the flap; pet = a slot, with access = an access name chosen in its list; or the curfew
+// form: its times lock_at and unlock_at, with curfew = "on" or "off" when that button was pressed.
 // The other curfew windows of the form, w1l, w1u, w2l, w2u, w3l and w3u (both empty = not used),
 // as the text of flap_set_curfew_extra. False if the form has none, or they are not times.
 static bool windows_of_form(const char *body, char *spec, size_t size, bool *too_long, bool *valid)
@@ -868,8 +871,31 @@ static esp_err_t command_post(httpd_req_t *r)
     } else if (form_get(body, "chips", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
     } else if (form_get(body, "curfew_memory", value, sizeof value, &too_long)) {
-        if (!strcmp(value, "clear")) { ok = true; bridge_clear_curfew_memory(); }
-        else if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
+        if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
+        else if (!strcmp(value, "resolve")) {
+            rec_curfew_entry_t entries[4] = { 0 };
+            bool valid = true;
+            for (int i = 0; i < 4 && valid; i++) {
+                char name[4], s[8] = "", e[8] = "", on[4] = "";
+                uint16_t smin, emin;
+                snprintf(name, sizeof name, "rs%d", i);
+                form_get(body, name, s, sizeof s, &too_long);
+                snprintf(name, sizeof name, "re%d", i);
+                form_get(body, name, e, sizeof e, &too_long);
+                valid = flap_parse_hhmm(s, &smin) && flap_parse_hhmm(e, &emin);
+                if (!valid) break;
+                snprintf(name, sizeof name, "ro%d", i);
+                form_get(body, name, on, sizeof on, &too_long);
+                entries[i] = (rec_curfew_entry_t){ .start_hour = (uint8_t)(smin / 60),
+                    .start_min = (uint8_t)(smin % 60), .end_hour = (uint8_t)(emin / 60),
+                    .end_min = (uint8_t)(emin % 60), .on = on[0] != 0 };
+            }
+            if (!valid || too_long) {
+                return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
+            }
+            ok = true;
+            bridge_resolve_curfew_key(entries);
+        }
     } else if (form_get(body, "time", value, sizeof value, &too_long)) {
         char offset_text[8] = "";
         form_get(body, "offset", offset_text, sizeof offset_text, &too_long);
@@ -941,11 +967,6 @@ static esp_err_t listen_post(httpd_req_t *r)
         if (!strcmp(value, "default")) hub_default_address(a);
         else if (too_long || !parse_eui64(value, a)) return message(r, "400 Bad Request", "Invalid request", "The address must be 16 hex digits.", 0);
         hub_set_address(a);
-    } else if (form_get(body, "capture", value, sizeof value, &too_long)) {
-        if (!strcmp(value, "arm")) hub_capture_arm();
-        else if (!strcmp(value, "clear")) hub_capture_clear();
-        else if (!strcmp(value, "solve")) bridge_solve_further();
-        else return message(r, "400 Bad Request", "Invalid request", "Choose arm, clear or solve.", 0);
     } else {
         form_get(body, "action", action, sizeof action, &too_long);
         if (strcmp(action, "on") && strcmp(action, "off"))

@@ -1,5 +1,6 @@
 #include "record.h"
 
+#include <stdio.h>
 #include <string.h>
 
 // record types
@@ -315,6 +316,21 @@ bool rec_read_report(const rec_key_t *key, const uint8_t *b, size_t n, rec_setti
     return true;
 }
 
+bool rec_describe_report(const rec_key_t *key, const uint8_t *b, size_t n, uint8_t p[REC_KEY_LEN], char *text,
+                          size_t size)
+{
+    size_t known = rec_plain(key, b, n, p);
+    if (!known) return false;
+    // a record of the flap: its length at byte 6, its type at byte 7 (00 = an acknowledgement)
+    size_t at = (size_t)snprintf(text, size, "%u bytes, record of %u, type %02x:", (unsigned)n, (unsigned)p[6], p[7]);
+    for (size_t i = 4; i < n && at + 4 < size; i++) {
+        // the key stops at REC_KEY_LEN: the rest is as received
+        at += (size_t)snprintf(text + at, size - at, "%s%02x", i == REC_KEY_LEN ? " | " : i == 4 ? " " : "",
+                               i < known ? p[i] : b[i]);
+    }
+    return true;
+}
+
 // A command of a hub: one record without its length, [type][0][number][time][data].
 static void build(const rec_key_t *key, uint8_t type, uint16_t number, int64_t utc, const uint8_t *data,
                   size_t size, uint8_t *out)
@@ -363,43 +379,22 @@ void rec_build_time(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t 
     build(key, REC_TIME, number, utc, data, sizeof data, out);
 }
 
-void rec_build_curfew_clear(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t out[REC_CURFEW_LEN])
-{
-    // build() cannot be reused: it keeps its plain bytes and reads the keystream in a
-    // REC_SETTING_LEN (25) array, and the command key itself (key->k) only goes that far. Bytes
-    // 25..57 are chosen here but sent unencrypted (no keystream of this session reaches them):
-    // the flap decodes them with its own real keystream, so what it ends up storing is that XOR,
-    // not literally these bytes -- not a reliable "clear" of the curfew, only something of the
-    // right shape for rec_solve_further to read the keystream back out of, from the report and
-    // the acknowledgement this command gets.
-    uint8_t p[REC_CURFEW_LEN] = { 0 };
-    static const uint8_t UNUSED[9] = { 0x00, 0x00, 0x42, 0x00, 0x00, 0x00, 0x42, 0x00, 0x06 };
-    p[4] = REC_CURFEW_LEN - 2;
-    p[6] = REC_CURFEW;
-    p[8] = (uint8_t)number;
-    p[9] = (uint8_t)(number >> 8);
-    rec_pack_time(utc, p + 10);
-    // p[14..21]: the 8 bytes not understood, left zero; then the 4 entries, 9 bytes each
-    for (int i = 0; i < 4; i++) memcpy(p + 22 + i * sizeof UNUSED, UNUSED, sizeof UNUSED);
-    uint8_t x = CHECK;
-    for (size_t i = 4; i < REC_CURFEW_LEN - 1; i++) {
-        if (i != 5) x ^= p[i];
-    }
-    p[REC_CURFEW_LEN - 1] = x;
-    out[0] = 0x01;
-    out[1] = 0;
-    out[2] = key->hdr[0] ^ 0x07;
-    out[3] = key->hdr[1];
-    for (size_t i = 4; i < REC_CURFEW_LEN; i++) out[i] = p[i] ^ (i < REC_KEY_LEN ? key->k[i] : 0);
-    out[5] = key->raw5;
-}
-
 // +0/+1 of a start, or +4/+5 of an end: minute & 3 in bits 6-7 of the first byte, (hour + 7) mod
 // 8 in bits 4-6 of the second, minute >> 2 in bits 0-3 of the second -- see rec_build_curfew.
 static void pack_curfew_time(uint8_t hour, uint8_t minute, uint8_t out[2])
 {
     out[0] = (uint8_t)((minute & 3) << 6);
     out[1] = (uint8_t)((((hour + 7) % 8) << 4) | (minute >> 2 & 0x0f));
+}
+
+// The 9 bytes of one entry, as rec_build_curfew places them and rec_read_curfew reads them
+// back: bytes 2, 3, 6 and 7 are never seen to move, left zero.
+static void pack_curfew_entry(const rec_curfew_entry_t *e, uint8_t out[9])
+{
+    memset(out, 0, 9);
+    pack_curfew_time(e->start_hour, e->start_min, out + 0);
+    pack_curfew_time(e->end_hour, e->end_min, out + 4);
+    out[8] = e->on ? 3 : 6;
 }
 
 void rec_build_curfew(const rec_key_t *key, uint16_t number, int64_t utc,
@@ -412,12 +407,7 @@ void rec_build_curfew(const rec_key_t *key, uint16_t number, int64_t utc,
     p[9] = (uint8_t)(number >> 8);
     rec_pack_time(utc, p + 10);
     // p[14..21]: never seen to move in a real command, left zero
-    for (int i = 0; i < 4; i++) {
-        uint8_t *e = p + 22 + i * 9;
-        pack_curfew_time(entries[i].start_hour, entries[i].start_min, e + 0);
-        pack_curfew_time(entries[i].end_hour, entries[i].end_min, e + 4);
-        e[8] = entries[i].on ? 3 : 6;
-    }
+    for (int i = 0; i < 4; i++) pack_curfew_entry(&entries[i], p + 22 + i * 9);
     uint8_t x = CHECK;
     for (size_t i = 4; i < REC_CURFEW_LEN - 1; i++) {
         if (i != 5) x ^= p[i];
@@ -439,39 +429,22 @@ static void unpack_curfew_time(uint8_t b0, uint8_t b1, uint8_t *hour, uint8_t *m
     *hour = (uint8_t)(((b1 >> 4 & 7) + 1) % 8);
 }
 
-bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
-                      rec_curfew_entry_t entries[4], uint8_t entries_reach[4])
+// Where a curfew record's entries start (type_at+16: a reserved byte, the record number, the
+// time, 8 bytes not understood, then the 4 entries), walking a report's chain of records from
+// byte 6 -- each a length then a type, the length counted from the type byte itself to the end
+// of that record -- with whatever of k reaches, usually enough for the first record or two (the
+// answer to the state request itself is short) even when nothing of the curfew is. False if none
+// of type REC_CURFEW turns up before k runs out.
+static bool find_curfew_entries_at(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
+                                   size_t *entries_at)
 {
-    memset(entries, 0, 4 * sizeof *entries);
-    memset(entries_reach, 0, 4);
-    // a report is a chain of records from byte 6, each a length then a type (REC_CURFEW for a
-    // curfew), the length counted from the type byte itself to the end of that record -- the
-    // chain is walked with whatever of k reaches, usually enough for the first record or two
-    // (the answer to the state request itself is short) even when nothing of the curfew is.
     size_t at = 6;
     while (at + 1 < n && at + 1 < k_reach) {
         uint8_t len = (uint8_t)(b[at] ^ k[at]);
         size_t type_at = at + 1;
         uint8_t type = (uint8_t)(b[type_at] ^ k[type_at]);
         if (type == REC_CURFEW) {
-            // as for a command (rec_build_curfew): a reserved byte, the record number, the
-            // time, 8 bytes not understood, then the 4 entries, 9 bytes each
-            size_t entries_at = type_at + 16;
-            for (int i = 0; i < 4; i++) {
-                size_t base = entries_at + (size_t)i * 9;
-                size_t avail = 0;
-                while (avail < 9 && base + avail < n && base + avail < k_reach) avail++;
-                if (avail >= 2) {
-                    unpack_curfew_time((uint8_t)(b[base] ^ k[base]), (uint8_t)(b[base + 1] ^ k[base + 1]),
-                                        &entries[i].start_hour, &entries[i].start_min);
-                }
-                if (avail >= 6) {
-                    unpack_curfew_time((uint8_t)(b[base + 4] ^ k[base + 4]), (uint8_t)(b[base + 5] ^ k[base + 5]),
-                                        &entries[i].end_hour, &entries[i].end_min);
-                }
-                if (avail >= 9) entries[i].on = (b[base + 8] ^ k[base + 8]) == 3;
-                entries_reach[i] = (uint8_t)avail;
-            }
+            *entries_at = type_at + 16;
             return true;
         }
         at = type_at + len;
@@ -479,10 +452,108 @@ bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t 
     return false;
 }
 
+bool rec_read_curfew(const uint8_t *k, size_t k_reach, const uint8_t *b, size_t n,
+                      rec_curfew_entry_t entries[4], uint8_t entries_reach[4])
+{
+    memset(entries, 0, 4 * sizeof *entries);
+    memset(entries_reach, 0, 4);
+    size_t entries_at;
+    if (!find_curfew_entries_at(k, k_reach, b, n, &entries_at)) return false;
+    for (int i = 0; i < 4; i++) {
+        size_t base = entries_at + (size_t)i * 9;
+        size_t avail = 0;
+        while (avail < 9 && base + avail < n && base + avail < k_reach) avail++;
+        if (avail >= 2) {
+            unpack_curfew_time((uint8_t)(b[base] ^ k[base]), (uint8_t)(b[base + 1] ^ k[base + 1]),
+                                &entries[i].start_hour, &entries[i].start_min);
+        }
+        if (avail >= 6) {
+            unpack_curfew_time((uint8_t)(b[base + 4] ^ k[base + 4]), (uint8_t)(b[base + 5] ^ k[base + 5]),
+                                &entries[i].end_hour, &entries[i].end_min);
+        }
+        if (avail >= 9) entries[i].on = (b[base + 8] ^ k[base + 8]) == 3;
+        entries_reach[i] = (uint8_t)avail;
+    }
+    return true;
+}
+
+int rec_extend_curfew_key(rec_deep_key_t *key, const uint8_t *b, size_t n,
+                          const rec_curfew_entry_t entries[4])
+{
+    if (!key->valid) return 0;
+    size_t entries_at;
+    if (!find_curfew_entries_at(key->k, key->reach, b, n, &entries_at)) return 0;
+    uint8_t want[36];
+    for (int i = 0; i < 4; i++) pack_curfew_entry(&entries[i], want + (size_t)i * 9);
+    int added = 0;
+    for (size_t i = 0; i < sizeof want; i++) {
+        size_t pos = entries_at + i;
+        if (pos >= n || pos >= REC_DEEP_KEY_LEN) break;
+        uint8_t found = (uint8_t)(b[pos] ^ want[i]);
+        if (pos < key->reach) {
+            if (key->k[pos] != found) return -1;
+            continue;
+        }
+        if (pos != key->reach) break;    // a gap would remain between reach and here
+        key->k[pos] = found;
+        key->reach = (uint8_t)(pos + 1);
+        added++;
+    }
+    return added;
+}
+
+int rec_jump_curfew_key(rec_deep_key_t *key, const rec_key_t *command_key, const uint8_t *b, size_t n,
+                        const rec_curfew_entry_t entries[4])
+{
+    if (!command_key->valid) return 0;
+    size_t entries_at;
+    if (!find_curfew_entries_at(command_key->k, REC_KEY_LEN, b, n, &entries_at)) return 0;
+    if (entries_at >= REC_DEEP_KEY_LEN) return 0;
+    if (!key->valid || key->hdr[0] != command_key->hdr[0] || key->hdr[1] != command_key->hdr[1]) {
+        *key = (rec_deep_key_t){ .valid = 1, .hdr = { command_key->hdr[0], command_key->hdr[1] },
+                                 .raw5 = command_key->raw5, .reach = REC_KEY_LEN };
+        memcpy(key->k, command_key->k, REC_KEY_LEN);
+    }
+    if (key->entries_at != entries_at) key->entries_known = 0;
+    key->entries_at = (uint8_t)entries_at;
+    uint8_t want[36];
+    for (int i = 0; i < 4; i++) pack_curfew_entry(&entries[i], want + (size_t)i * 9);
+    int added = 0;
+    for (size_t i = 0; i < sizeof want; i++) {
+        size_t pos = entries_at + i;
+        if (pos >= n || pos >= REC_DEEP_KEY_LEN) break;
+        uint8_t found = (uint8_t)(b[pos] ^ want[i]);
+        if (i < key->entries_known) {
+            if (key->k[pos] != found) return -1;
+            continue;
+        }
+        key->k[pos] = found;
+        if ((uint8_t)(i + 1) > key->entries_known) key->entries_known = (uint8_t)(i + 1);
+        added++;
+    }
+    return added;
+}
+
 void rec_build_ack_of(const rec_key_t *key, uint16_t record, int64_t utc, uint8_t type, uint8_t out[REC_ACK_LEN])
 {
     const uint8_t data[3] = { type, 0, 0 };
     build(key, TYPE_ACK, record, utc, data, sizeof data, out);
+}
+
+bool rec_refresh_number(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t *frame, size_t n)
+{
+    if (!key->valid || n < 14 || n > REC_KEY_LEN) return false;
+    frame[8] = (uint8_t)number ^ key->k[8];
+    frame[9] = (uint8_t)(number >> 8) ^ key->k[9];
+    uint8_t t[4];
+    rec_pack_time(utc, t);
+    for (size_t i = 0; i < 4; i++) frame[10 + i] = t[i] ^ key->k[10 + i];
+    uint8_t x = CHECK;
+    for (size_t i = 4; i < n - 1; i++) {
+        if (i != 5) x ^= (uint8_t)(frame[i] ^ key->k[i]);
+    }
+    frame[n - 1] = x ^ key->k[n - 1];
+    return true;
 }
 
 void rec_build_ack(const rec_key_t *key, uint16_t record, int64_t utc, uint8_t out[REC_ACK_LEN])

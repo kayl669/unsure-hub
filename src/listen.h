@@ -44,6 +44,7 @@ typedef struct {
     bool new_hub;               // first frame heard from this hub: see listen_t.peer
     const uint8_t *src, *dst;   // radio addresses in the frame, as given to listen_parse; dst is
                                 // NULL when the frame is not sent to a long address
+    uint8_t seq;                // MAC header sequence number of this frame, whoever sent it
 } listen_frame_t;
 
 // Reads a frame without its checksum, of the network pan, heard at time now.

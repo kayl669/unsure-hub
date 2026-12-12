@@ -51,6 +51,10 @@
 #define COMMAND_DELAY_MS 15
 // the flap checks in every 5 s: heard again after this long, it has connected anew
 #define RECONNECT_US 120000000LL
+// a read-only command's ack or data frame, while listening (listen_frame): past this since it
+// was sent, a late one is no longer answered -- it is more likely of some exchange of the
+// other hub's own than of this one, now abandoned
+#define LISTEN_READ_DEADLINE_US 10000000LL
 
 static const char *TAG = "sureflap_hub";
 
@@ -83,30 +87,21 @@ static capture_t capture;            // guarded by heard_mux, like the rest of l
 static uint8_t capture_session[2];   // session of the last report heard, while listening
 static bool capture_session_valid;   // guarded by heard_mux
 
-// Active listening (hub_arm_inject): a short window during which the flap's own check-in, which
-// every hub shares, is answered like outside listening mode, if something was queued meanwhile.
-#define INJECT_WINDOW_US (20 * 1000000LL)
-static volatile int64_t inject_until_us;
-
-void hub_arm_inject(void)
-{
-    inject_until_us = esp_timer_get_time() + INJECT_WINDOW_US;
-}
-
-static bool inject_active(void)
-{
-    int64_t until = inject_until_us;
-    return until != 0 && esp_timer_get_time() < until;
-}
-
 static volatile bool dev_online;
 static volatile int64_t last_beacon_us;
 
-static volatile uint32_t tx_ok, tx_fail;
+static volatile uint32_t tx_ok, tx_fail, tx_acked;
 static volatile int64_t tx_start_us;
 static volatile int32_t tx_us;    // from the last transmit request to its completion
 static volatile int8_t last_rssi;
 static uint8_t hub_seq, hub_txseq, dev_ctr;
+// The latest MAC sequence number heard from the hub role while listening (listen_frame): this
+// hub's own frames share the official hub's address, so to the flap -- which drops a frame as
+// a duplicate of one already seen from the same address and sequence number, not knowing two
+// senders stand behind it -- hub_seq starting fresh from 0 each boot is almost certain to repeat
+// a number the official hub, sending far more often, already used. Caught up to just before a
+// readonly request's injection, instead.
+static uint8_t hub_dsn_seen;
 
 // Per-session XOR keystream of the register frames.
 // Set by the embedded bridge (flap.c) once verified.
@@ -125,6 +120,23 @@ static bool cmd_waiting_ack = false;
 static bool cmd_direct = false;
 // reading the flap: gives way to any other command, and its progress is not reported
 static bool cmd_background = false;
+// cannot change anything the flap keeps: let through even while listening, once
+static bool cmd_readonly = false;
+// listening: a read-only command was just sent riding the flap's own check-in (see listen_frame),
+// so its ack and then its data frame are expected next -- answered the same way hub_handle
+// answers its own, or the flap never gets to send what was actually asked for
+static bool cmd_listen_waiting_ack = false;
+static bool cmd_listen_waiting_data = false;
+static int64_t cmd_listen_deadline_us = 0;    // either flag above is stale past this: ignored,
+                                               // so a lost frame cannot misfire on some later,
+                                               // unrelated exchange of the other hub's own
+
+// The command key as flap.c has it, kept current here (hub_sync_key, called every tick) so a
+// read-only command queued a while before it is actually sent while listening can have its
+// record number and time re-stamped (rec_refresh_number) right then, rather than carry
+// whatever was current when it was queued. hdr/raw5 are left zero: rec_refresh_number does not
+// use them.
+static rec_key_t snap_key = { 0 };
 
 static void log_scan(void)
 {
@@ -156,7 +168,10 @@ void IRAM_ATTR esp_ieee802154_transmit_done(const uint8_t *frame, const uint8_t 
 {
     tx_ok++;
     tx_us = (int32_t)(esp_timer_get_time() - tx_start_us);
-    if (ack) esp_ieee802154_receive_handle_done((uint8_t *)ack);
+    if (ack) {
+        tx_acked++;
+        esp_ieee802154_receive_handle_done((uint8_t *)ack);
+    }
 }
 
 void IRAM_ATTR esp_ieee802154_transmit_failed(const uint8_t *frame, esp_ieee802154_tx_error_t error)
@@ -209,11 +224,12 @@ void hub_capture_arm(void)
     taskEXIT_CRITICAL(&heard_mux);
 }
 
-void hub_capture_clear(void)
+bool hub_capture_armed(void)
 {
     taskENTER_CRITICAL(&heard_mux);
-    capture_clear(&capture);
+    bool armed = capture.armed;
     taskEXIT_CRITICAL(&heard_mux);
+    return armed;
 }
 
 int hub_capture(capture_frame_t *out, int max, bool *armed)
@@ -285,6 +301,8 @@ void hub_set_listening(bool on)
     taskENTER_CRITICAL(&cmd_mux);
     cmd_retries = 0;
     cmd_waiting_ack = false;
+    cmd_listen_waiting_ack = false;
+    cmd_listen_waiting_data = false;
     taskEXIT_CRITICAL(&cmd_mux);
     dev_online = false;     // the flap may have joined the other hub meanwhile
     last_beacon_us = 0;     // its next check-in counts as a new connection
@@ -307,6 +325,7 @@ void hub_get_radio(hub_radio_t *out)
         .dropped = dropped,
         .tx_done = tx_ok,
         .tx_failed = tx_fail,
+        .tx_acked = tx_acked,
         .last_tx_us = tx_us,
     };
 }
@@ -416,6 +435,15 @@ void hub_clear_key(void)
     taskEXIT_CRITICAL(&cmd_mux);
 }
 
+void hub_sync_key(const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid)
+{
+    taskENTER_CRITICAL(&cmd_mux);
+    if (valid) memcpy(snap_key.k, k, sizeof snap_key.k);
+    snap_key.number = number;
+    snap_key.valid = valid;
+    taskEXIT_CRITICAL(&cmd_mux);
+}
+
 static bool queue_writereg1(uint16_t reg, uint8_t val)
 {
     uint8_t pkt[12];
@@ -462,11 +490,11 @@ bool hub_queue_write(uint16_t reg, uint8_t value)
     return !busy && queue_writereg1(reg, value);
 }
 
-bool hub_queue_record(const uint8_t *frame, size_t n, bool background)
+bool hub_queue_record(const uint8_t *frame, size_t n, bool background, bool readonly)
 {
     if (n > sizeof cmd_buf) return false;
     taskENTER_CRITICAL(&cmd_mux);
-    bool free = (!listening || inject_active()) && (cmd_retries == 0 || cmd_background);
+    bool free = (!listening || readonly) && (cmd_retries == 0 || cmd_background);
     if (free) {
         memcpy(cmd_buf, frame, n);
         cmd_len = (int)n;
@@ -474,15 +502,20 @@ bool hub_queue_record(const uint8_t *frame, size_t n, bool background)
         cmd_waiting_ack = false;
         cmd_direct = true;
         cmd_background = background;
+        cmd_readonly = readonly;
     }
     taskEXIT_CRITICAL(&cmd_mux);
     if (free) hub_log("cmd-queued ", frame, (int)n);
     return free;
 }
 
-static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl, int n)
+// cca: checks the channel is clear just before transmitting, rather than going out regardless.
+// Only readonly's own injection (listen_frame) passes true: while listening, the flap's check-in
+// it rides is the one moment another hub, sharing it the same way, may also be transmitting --
+// unlike every other reply here, always this hub's own turn alone to answer.
+static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl, int n, bool cca)
 {
-    if (listening && !inject_active()) return;
+    if (listening && !cmd_readonly) return;
     static uint8_t txb[4][128];
     static unsigned txi;
     uint8_t *f = txb[txi++ & 3];
@@ -503,7 +536,7 @@ static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl
     esp_rom_delay_us(TX_DELAY_US);    // the flap is not listening yet just after its own frame
     crumb[0] = 20;
     tx_start_us = esp_timer_get_time();
-    esp_ieee802154_transmit(f, false);
+    esp_ieee802154_transmit(f, cca);
     crumb[0] = 21;
 }
 
@@ -511,7 +544,7 @@ static void hub_tx(uint8_t type, bool ack, const uint8_t *dst, const uint8_t *pl
 static void reply_checkin(const uint8_t *dst, uint8_t type)
 {
     uint8_t out[3] = { type, hub_txseq++, dev_ctr };
-    hub_tx(1, false, dst, out, 3);
+    hub_tx(1, false, dst, out, 3, false);
 }
 
 static void hub_handle(const rxf_t *r)
@@ -539,12 +572,12 @@ static void hub_handle(const rxf_t *r)
         uint8_t b[7] = { 0xff, 0x4f, 0x00, 0x00, 0x7e, 0x02, 0x00 };
         if (n > 1 && p[1] == 0x0f) b[5] = 0x01;
         else if (n > 1 && p[1] == 0x2f) b[5] = 0x02;
-        hub_tx(0, false, NULL, b, 7);
+        hub_tx(0, false, NULL, b, 7, false);
         hub_log("beaconreq ", p, n);
     } else if (p[0] == 0x01 && !dev_online && (fcf & 7) == 3) { // Association Request
         // association response: short address given to the flap, then status
         uint8_t a[4] = { 0x02, 0x01, 0x00, 0x00 };
-        hub_tx(3, true, src, a, 4);
+        hub_tx(3, true, src, a, 4, false);
         hub_log("assoc ", p, n);
     } else if (p[0] == 0x13 && n > 1) { // Session Start -> Online
         dev_online = true;
@@ -553,7 +586,7 @@ static void hub_handle(const rxf_t *r)
         out[1] = hub_txseq++;
         out[2] = p[1];
         out[3] = 0;
-        hub_tx(1, true, src, out, 4);
+        hub_tx(1, true, src, out, 4, false);
         hub_log("start ", p, n);
     } else if (p[0] == 0x08 && n > 2) { // 5.56 s Periodic Online Beacon
         int64_t previous = last_beacon_us;
@@ -577,7 +610,7 @@ static void hub_handle(const rxf_t *r)
         if (txlen > 0 && direct) {
             // the flap's acknowledgement is then answered with 0x0a, as after any command
             txpkt[1] = hub_txseq++;
-            hub_tx(1, true, src, txpkt, txlen);
+            hub_tx(1, true, src, txpkt, txlen, false);
             hub_log("online ", p, n);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
@@ -588,7 +621,7 @@ static void hub_handle(const rxf_t *r)
             hub_log("online ", p, n);
             vTaskDelay(pdMS_TO_TICKS(COMMAND_DELAY_MS));
             txpkt[1] = hub_txseq++;
-            hub_tx(1, true, src, txpkt, txlen);
+            hub_tx(1, true, src, txpkt, txlen, false);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
             bridge_on_tx(false);
@@ -604,7 +637,7 @@ static void hub_handle(const rxf_t *r)
         // the official hub sends 0xff here, but copying its replies made the flap repeat
         // the same report forever
         out[3] = 0;
-        hub_tx(1, false, src, out, 4);
+        hub_tx(1, false, src, out, 4, false);
         hub_log("data ", p, n);
         capture_note("data ", p, (size_t)n);
         check_session(p, n);
@@ -624,7 +657,7 @@ static void hub_handle(const rxf_t *r)
         out[1] = hub_txseq++;
         out[2] = dev_ctr;
         out[3] = 0;
-        hub_tx(1, false, src, out, 4);
+        hub_tx(1, false, src, out, 4, false);
         hub_log(was_waiting ? "txcmd-ack " : "ack ", p, n);
         if (was_waiting && !background) bridge_on_tx(true);
     } else if (p[0] == 0x0a && n > 1) {
@@ -650,6 +683,27 @@ static void listen_frame(const rxf_t *r)
     // the table of the status page offers its addresses: this tells when a new hub is heard
     if (f.new_hub && shown) hub_log("listen-hub ", f.src, 8);
     if (shown) hub_log(f.tag, f.payload, (int)f.len);
+    // the flap's own report, decoded as far as the command key snapshotted for it reaches: so
+    // what a chip-list answer or any other report actually says need not stay a hex dump
+    if (shown && f.report && snap_key.valid) {
+        uint8_t p[REC_KEY_LEN];
+        char text[160];
+        if (rec_describe_report(&snap_key, f.payload, (size_t)f.len, p, text, sizeof text)) hub_log_str("report ", text);
+        rec_setting_t s;
+        if (rec_read_report(&snap_key, f.payload, (size_t)f.len, &s) && memcmp(s.target, REC_FLAP, REC_TARGET_LEN)) {
+            char chip[FLAP_CHIP_TEXT], line[96];
+            flap_format_chip(s.target, chip);
+            snprintf(line, sizeof line, "place %u: chip %s, %s", s.place, chip, flap_setting_access_name(s.value));
+            hub_log_str("chip ", line);
+        }
+    }
+    // the check-in's clock is sent in clear (docs/PROTOCOL.md): no key needed to read it
+    if (shown && !strcmp(f.tag, "online ") && f.len > 5) {
+        char line[32];
+        snprintf(line, sizeof line, "%02u:%02u ctr=%u flags=%02x", f.payload[4], f.payload[5], f.payload[1],
+                 f.payload[2]);
+        hub_log_str("checkin ", line);
+    }
     taskENTER_CRITICAL(&heard_mux);
     // the flap's own reports carry the session unmodified: losing it (a new one, or the first
     // seen since listening started) means whatever the capture already holds is of a session
@@ -670,33 +724,84 @@ static void listen_frame(const rxf_t *r)
         // rather than waiting for a manual Solve
         bridge_solve_further();
     }
+    if (f.payload[0] == 0x0a && f.from == LISTEN_FLAP && f.len > 1) dev_ctr = f.payload[1];
+    if (f.from == LISTEN_HUB) hub_dsn_seen = f.seq;
     if (f.report) {
+        // the data frame actually asked for: without this ack the flap never sends it, no
+        // matter how many times the command above is retried -- it is waiting on us, not on
+        // the other hub, which heard none of this exchange and so cannot answer it either
+        if (cmd_listen_waiting_data && f.from == LISTEN_FLAP && f.len > 2) {
+            cmd_listen_waiting_data = false;
+            if (esp_timer_get_time() < cmd_listen_deadline_us) {
+                dev_ctr = f.payload[1];
+                uint8_t out[4] = { 0x02, hub_txseq++, f.payload[1], 0 };
+                hub_seq = (uint8_t)(hub_dsn_seen + 1);
+                hub_tx(1, false, f.src, out, 4, false);
+            }
+        }
         check_session(f.payload, (int)f.len);
         bridge_on_frame(f.payload, (int)f.len);
     }
-    // hub_arm_inject: the flap's own check-in is shared by every hub, so answering this one
-    // with whatever is queued does not take it over -- unlike leaving listening mode, which
-    // answers every one of them until a command is queued, racing the other hub meanwhile
-    if (inject_active() && f.from == LISTEN_FLAP && f.payload[0] == 0x08 && f.len > 2) {
+    // the flap's acknowledgement of the command below, which it otherwise never hears answered
+    // and so never follows with the data frame that command actually asked for
+    if (cmd_listen_waiting_ack && f.from == LISTEN_FLAP && f.payload[0] == 0x02 && f.len > 2) {
+        cmd_listen_waiting_ack = false;
+        if (esp_timer_get_time() < cmd_listen_deadline_us) {
+            cmd_listen_waiting_data = true;
+            cmd_listen_deadline_us = esp_timer_get_time() + LISTEN_READ_DEADLINE_US;
+            uint8_t out[4] = { 0x0a, hub_txseq++, dev_ctr, 0 };
+            hub_seq = (uint8_t)(hub_dsn_seen + 1);
+            hub_tx(1, false, f.src, out, 4, false);
+            hub_log("txcmd-ack ", f.payload, (int)f.len);
+        }
+    }
+    // a read-only command queued meanwhile rides the flap's own check-in, shared by every hub --
+    // this one uses the official hub's own address, so to the flap the two are indistinguishable
+    // and share one record number, which the official hub keeps advancing on its own. A number
+    // that was current when this was queued is refreshed (rec_refresh_number) right below, to
+    // one current now instead; still, an answer can go to whichever of the two hubs the flap
+    // happens to be replying to, so this tries again on a later check-in rather than giving up
+    // on the first -- never while an earlier try is still awaited, so as not to send a second
+    // one into the same exchange
+    if ((cmd_listen_waiting_ack || cmd_listen_waiting_data) && esp_timer_get_time() >= cmd_listen_deadline_us) {
+        cmd_listen_waiting_ack = false;    // its ack or its data frame never came: tried enough
+        cmd_listen_waiting_data = false;
+    }
+    if (cmd_readonly && f.from == LISTEN_FLAP && f.payload[0] == 0x08 && f.len > 2 &&
+        !cmd_listen_waiting_ack && !cmd_listen_waiting_data) {
         uint8_t txpkt[64];
         int txlen = 0;
         bool background = false;
+        uint16_t number_used = 0;
         taskENTER_CRITICAL(&cmd_mux);
-        if (cmd_retries > 0 && cmd_len > 0) {
+        if (cmd_retries > 0 && cmd_len > 0 && cmd_readonly) {
             txlen = cmd_len;
             memcpy(txpkt, cmd_buf, txlen);
             background = cmd_background;
-            cmd_retries = 0;       // one answer per arming: no automatic retry while listening
+            cmd_retries--;
             cmd_waiting_ack = false;
+            // a number and a time fresh for right now, not whatever was current when this was
+            // built: the session is shared, and another hub may well have sent one since then,
+            // and the flap may check the time for freshness too, not just the number
+            if (snap_key.valid) {
+                uint16_t number = (uint16_t)(snap_key.number + 1);
+                if (rec_refresh_number(&snap_key, number, (int64_t)time(NULL), txpkt, (size_t)txlen)) {
+                    snap_key.number = number;
+                    number_used = number;
+                }
+            }
         }
         taskEXIT_CRITICAL(&cmd_mux);
         if (txlen > 0) {
             txpkt[1] = hub_txseq++;
-            hub_tx(1, true, f.src, txpkt, txlen);
+            hub_seq = (uint8_t)(hub_dsn_seen + 1);
+            hub_tx(1, true, f.src, txpkt, txlen, true);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
+            cmd_listen_waiting_ack = true;
+            cmd_listen_deadline_us = esp_timer_get_time() + LISTEN_READ_DEADLINE_US;
             if (!background) bridge_on_tx(false);
-            inject_until_us = 0;    // sent: done, back to purely listening
+            if (number_used) bridge_on_number_used(number_used);
         }
     }
 }
@@ -780,6 +885,7 @@ void app_main(void)
         ret = nvs_flash_init();
     }
     ESP_ERROR_CHECK(ret);
+    web_assets_mount();
 
     cfg_load();
     memcpy(hub_mac, g_cfg.hub_mac, 8);

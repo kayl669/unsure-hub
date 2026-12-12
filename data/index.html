@@ -24,6 +24,7 @@
             <p><strong>Flap clock :</strong> <span id="flap-clock">-</span></p>
             <p><strong>Command key :</strong> <span id="command-key">-</span></p>
         </div>
+        <p class="muted" id="capture-solved" hidden></p>
         <div class="section-title"><h3>Cat flap</h3></div>
         <div class="info-grid">
             <p><strong>Last command :</strong> <span id="command-status">-</span></p>
@@ -78,40 +79,24 @@
         <details open id="pets-card">
         <summary>Pets <span class="muted" id="pets-summary"></span></summary>
         <div id="pets" class="table-scroll"></div>
-        <p class="muted" id="access-note" hidden>Keep Out lets a pet go out but not back in, and Locked stops it both
-            ways: mind where it is, as it may be shut outside.</p>
         <form method="POST" action="/command" class="controls" id="chip-controls" hidden>
             <button type="submit" class="btn btn-light btn-small" name="chips" value="read" id="chips-button"
                     disabled>Read the chips of the flap</button>
             <span class="muted" id="chips-state"></span>
         </form>
         <div id="new-chips"></div>
-        <details id="ignored-chips" hidden>
-            <summary class="muted">Ignored chips</summary>
-            <p class="muted">Chips of forgotten pets: reading the flap no longer adds them. Name one to add it back.</p>
-            <div id="ignored-list"></div>
-        </details>
         </details>
     </section>
     <section class="card">
-        <div class="section-title"><h3>Passages</h3></div>
-        <p class="muted">Latest records of the flap, newest first. With a command key, the hub reads the
-            direction of a passage by itself. On a line asking for it, tell whether the pet went out or came in:
-            it applies to the following passages. Records without a chip are left out.</p>
+        <details open id="passages-card">
+        <summary>Passages <span class="muted" id="passages-summary"></span></summary>
         <div id="passages">Nothing since the hub started</div>
-        <div class="section-title"><h3>Calibration</h3></div>
-        <div id="calibration" class="calibration muted">-</div>
-        <form method="POST" action="/passage" id="reset-calibration">
-            <button type="submit" class="btn btn-light btn-small" name="action" value="reset">Reset the calibration</button>
-        </form>
+        </details>
     </section>
     <section class="card">
         <details id="debug">
             <summary>Debug <span class="muted" id="debug-summary"></span></summary>
             <div class="section-title"><h3>Listening mode</h3></div>
-            <p class="muted">To follow the exchanges of the flap with any hub: this one sends nothing and logs every
-                frame of the network, whatever the radio address of the hubs. Start listening before plugging a hub
-                in, and unplug it before stopping.</p>
             <form method="POST" action="/listen" id="listen" class="controls">
                 <span><strong>State :</strong> <span id="listen-state">-</span></span>
                 <button type="submit" class="btn btn-light btn-small" name="action" value="on" id="listen-button"
@@ -124,39 +109,35 @@
             <form method="POST" action="/listen" class="controls" id="listen-filter" hidden>
                 <label class="muted">Log of <select name="filter" id="listen-filter-list"></select></label>
                 <button type="submit" class="btn btn-light btn-small">Show</button>
-                <span class="muted">The frames of that hub, and those of the flap to it.</span>
-            </form>
-            <div class="section-title"><h3>Capture a command</h3></div>
-            <p class="muted">Freezes a command reaching further than the command key (a curfew, say), the report of
-                the flap answering it, and its acknowledgement, so it is not lost in the noise of the check-in cycle
-                before it can be read back here. Arm it, then send such a command: from the other hub while
-                listening, or from this one with the button below (a flap using records only).</p>
-            <form method="POST" action="/listen" class="controls" id="capture-controls">
-                <span><strong>State :</strong> <span id="capture-state">-</span></span>
-                <button type="submit" class="btn btn-light btn-small" name="capture" value="arm"
-                        id="capture-arm-button" disabled>Arm the capture</button>
-                <button type="submit" class="btn btn-light btn-small" name="capture" value="clear"
-                        id="capture-clear-button" disabled>Clear</button>
-                <button type="submit" class="btn btn-light btn-small" name="capture" value="solve"
-                        id="capture-solve-button" disabled>Solve</button>
             </form>
             <form method="POST" action="/command" class="controls" id="curfew-read-controls" hidden>
                 <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="read"
                         id="curfew-read-button" disabled>Read the curfew from the flap</button>
-                <span class="muted">Asks for state 0x12 and decodes as far as the command key, or a deep key
-                    solved for this session, reaches: usually nothing, since both stop well short of the
-                    entries (<a href="/api/status">API JSON</a>'s <code>curfew_memory</code>).</span>
+                <span class="muted" id="curfew-read-state"></span>
             </form>
             <div class="table-scroll" id="curfew-read-result" hidden></div>
-            <form method="POST" action="/command" class="controls" id="curfew-clear-controls" hidden>
-                <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="clear"
-                        id="curfew-clear-button" disabled>Write a test curfew</button>
-                <span class="muted">Only to solve the key from its echo: the command key does not reach the
-                    entries, so what the flap ends up storing is not under control, and it may refuse the
-                    command instead. Overwrites the current curfew either way.</span>
+            <form method="POST" action="/command" id="curfew-resolve-controls" hidden>
+                <div class="table-scroll">
+                    <table class="pets" id="curfew-resolve-table">
+                        <thead><tr><th>Window</th><th>Start</th><th>End</th><th>On</th></tr></thead>
+                        <tbody>
+                            <tr><td>0</td><td><input type="time" name="rs0"></td><td><input type="time" name="re0"></td>
+                                <td><input type="checkbox" name="ro0"></td></tr>
+                            <tr><td>1</td><td><input type="time" name="rs1"></td><td><input type="time" name="re1"></td>
+                                <td><input type="checkbox" name="ro1"></td></tr>
+                            <tr><td>2</td><td><input type="time" name="rs2"></td><td><input type="time" name="re2"></td>
+                                <td><input type="checkbox" name="ro2"></td></tr>
+                            <tr><td>3</td><td><input type="time" name="rs3"></td><td><input type="time" name="re3"></td>
+                                <td><input type="checkbox" name="ro3"></td></tr>
+                        </tbody>
+                    </table>
+                </div>
+                <div class="controls">
+                    <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="resolve"
+                            id="curfew-resolve-button" disabled>Resolve curfew key</button>
+                    <span class="muted" id="curfew-resolve-state"></span>
+                </div>
             </form>
-            <p class="muted" id="capture-solved" hidden></p>
-            <div id="capture-frames" class="table-scroll"></div>
             <div class="section-title" id="clock-title" hidden><h3>Clock of the flap</h3></div>
             <form method="POST" action="/command" class="controls" id="time-controls" hidden>
                 <button type="submit" class="btn btn-light btn-small" name="time" value="set" id="time-button"
@@ -171,8 +152,7 @@
             <div class="section-title"><h3>Log</h3></div>
             <p id="radio" class="muted">Loading…</p>
             <p><button type="button" class="btn btn-light btn-small" id="save-log">Save the log</button>
-                <button type="button" class="btn btn-light btn-small" id="clear-log">Clear the log</button>
-                <span class="muted">All the lines received since this page was opened or the log cleared.</span></p>
+                <button type="button" class="btn btn-light btn-small" id="clear-log">Clear the log</button></p>
             <pre id="log" class="log"></pre>
         </details>
     </section>

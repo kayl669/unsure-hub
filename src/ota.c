@@ -6,8 +6,9 @@
 //        key      = PBKDF2-HMAC-SHA256(sha256(password), "nonce:cnonce", 10000), in hex
 //   4. hub  -> host       "OK", then the hub connects to <host_tcp_port> over TCP
 //   5. the host streams the image, the hub answers each block with the byte count, then "OK"
-// With --spiffs (command 100), as the hub has no file system, a file holding "factory reset"
-// erases the settings and the flap state instead (receive_reset).
+// With --spiffs (command 100): a real filesystem image (bigger than RESET_MAX_SIZE) is written
+// to the "storage" partition (receive_fs_image); a short file holding "factory reset" instead
+// erases the settings and the flap state (receive_reset) -- kept from before "storage" existed.
 #include "ota.h"
 
 #include <ctype.h>
@@ -17,6 +18,7 @@
 #include "esp_app_desc.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "esp_partition.h"
 #include "esp_random.h"
 #include "esp_system.h"
 #include "freertos/FreeRTOS.h"
@@ -140,6 +142,46 @@ static const char *receive_image(int s, const invite_t *inv)
     return NULL;
 }
 
+// Receives a filesystem image and writes it to the "storage" partition (partitions.csv), the
+// one web_ui.c's web_assets_mount() reads the pages from. Same protocol as receive_image, but
+// a plain partition write (esp_partition_*), not esp_ota_*: this is data, not an application.
+static const char *receive_fs_image(int s, const invite_t *inv)
+{
+    static uint8_t buf[1460];
+    const esp_partition_t *part = esp_partition_find_first(ESP_PARTITION_TYPE_DATA, ESP_PARTITION_SUBTYPE_DATA_SPIFFS,
+                                                            "storage");
+    if (!part || inv->size == 0 || inv->size > part->size) return "ERROR: image does not fit";
+    if (esp_partition_erase_range(part, 0, part->size) != ESP_OK) return "ERROR: cannot erase the partition";
+
+    mbedtls_md5_context md5;
+    mbedtls_md5_init(&md5);
+    mbedtls_md5_starts(&md5);
+    const char *error = NULL;
+    unsigned got = 0;
+    while (!error && got < inv->size) {
+        size_t want = inv->size - got < sizeof buf ? inv->size - got : sizeof buf;
+        int n = recv(s, buf, want, 0);
+        if (n <= 0) {
+            error = "ERROR: transfer interrupted";
+        } else if (esp_partition_write(part, got, buf, (size_t)n) != ESP_OK) {
+            error = "ERROR: flash write failed";
+        } else {
+            mbedtls_md5_update(&md5, buf, (size_t)n);
+            got += (unsigned)n;
+            char ack[12];
+            snprintf(ack, sizeof ack, "%d", n);
+            if (!send_text(s, ack)) error = "ERROR: transfer interrupted";
+        }
+    }
+    uint8_t digest[16];
+    char digest_hex[33];
+    mbedtls_md5_finish(&md5, digest);
+    mbedtls_md5_free(&md5);
+    to_hex(digest, sizeof digest, digest_hex);
+    if (!error && strcasecmp(digest_hex, inv->md5) != 0) error = "ERROR: MD5 mismatch";
+    return error;
+}
+
 // Receives a request to erase the settings: RESET_TEXT, whatever the case and the spaces or
 // line ends around it. Returns NULL if it is one, else the reason.
 static const char *receive_reset(int s, const invite_t *inv)
@@ -177,7 +219,9 @@ static void run_update(const invite_t *inv)
         return;
     }
     ESP_LOGW(TAG, "receiving %u bytes", inv->size);
-    const char *error = inv->command == CMD_RESET ? receive_reset(s, inv) : receive_image(s, inv);
+    bool reset = inv->command == CMD_RESET && inv->size <= RESET_MAX_SIZE;
+    bool fs_image = inv->command == CMD_RESET && !reset;
+    const char *error = reset ? receive_reset(s, inv) : fs_image ? receive_fs_image(s, inv) : receive_image(s, inv);
     send_text(s, error ? error : "OK");
     vTaskDelay(pdMS_TO_TICKS(500));
     close(s);
@@ -185,10 +229,12 @@ static void run_update(const invite_t *inv)
         ESP_LOGW(TAG, "%s", error);
         return;
     }
-    if (inv->command == CMD_RESET) {
+    if (reset) {
         // the hub then starts as on first use, with its setup access point
         ESP_LOGW(TAG, "factory reset: erasing the settings and the flap state, restarting");
         nvs_flash_erase();
+    } else if (fs_image) {
+        ESP_LOGW(TAG, "filesystem image installed, restarting");
     } else {
         ESP_LOGW(TAG, "update installed, restarting");
     }
@@ -227,7 +273,7 @@ static void ota_task(void *arg)
                 reply(s, &from, "OTA disabled: set an OTA password on the hub web page");
                 continue;
             }
-            if (cmd == CMD_RESET && (next.size == 0 || next.size > RESET_MAX_SIZE)) {
+            if (cmd == CMD_RESET && next.size == 0) {
                 reply(s, &from, "No file system: send a file holding \"factory reset\"");
                 continue;
             }

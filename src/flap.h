@@ -32,7 +32,6 @@
 #define FLAP_CHIP_TEXT       16     // 15 digits and the terminator
 #define FLAP_SEEN_CHIPS      8      // chip values compared to find a key, per record position
 #define FLAP_NOT_A_PET       (FLAP_MAX_PETS + 1)    // slot of a record without a chip
-#define FLAP_MAX_IGNORED     8      // chips of forgotten pets, kept from coming back
 // flap clock synchronisation
 #define FLAP_CLOCK_PERIOD_MS (24 * 3600000LL)   // routine resynchronisation (drift)
 #define FLAP_CLOCK_WRONG_MS  3600000LL          // minimum delay when the flap hour is wrong
@@ -92,8 +91,6 @@ typedef struct {
     uint8_t numbers[FLAP_MAX_PETS][FLAP_CHIP_LEN];    // chip number of each slot, see flap_parse_chips
     uint8_t numbered;                           // bit slot-1 set = the slot has a chip number
     uint16_t home_country;                      // see flap_country_number, 0 = unknown
-    uint8_t ignored[FLAP_MAX_IGNORED][FLAP_CHIP_LEN];   // chips of forgotten pets, oldest first
-    uint8_t ignored_count;
 } flap_cfg_t;
 
 // Local wall-clock time. valid = false until the clock is synchronised.
@@ -214,9 +211,11 @@ typedef struct {
     bool (*write_register)(void *ctx, uint16_t reg, uint8_t value);
     // The key given by set_key turned out to be wrong.
     void (*revoke_key)(void *ctx);
-    // Queue a command made with record.h for the next check-in; false if one is waiting.
-    // A background command gives way to the next one and its progress is not reported.
-    bool (*send_record)(void *ctx, const uint8_t *frame, size_t n, bool background);
+    // Queue a command made with record.h for the next check-in; see hub_queue_record.
+    bool (*send_record)(void *ctx, const uint8_t *frame, size_t n, bool background, bool readonly);
+    // Keeps the radio side's copy of the command key current, for listen_frame's re-stamping
+    // (rec_refresh_number). Called every tick; k and number are undefined when valid is false.
+    void (*sync_key)(void *ctx, const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid);
     void (*log)(void *ctx, const char *msg);
 } flap_ops_t;
 
@@ -305,14 +304,16 @@ typedef struct {
         bool got;                // a curfew record answered, even if nothing of it was read
         rec_curfew_entry_t entries[4];
         uint8_t reach[4];        // rec_read_curfew's reach for each
+        bool pending;            // "Read the curfew from the flap" sent, its answer not in yet
+        char status[48];         // of that request: empty once got, so the table speaks for it
     } curfew_read;
-    struct {                    // clearing the curfew a flap using records keeps itself: only to
-        // get an echo long enough for a capture to solve the deep key (rec_solve_further);
-        // nothing of its own is kept, see the log
-        bool pending;           // the command `number` is in flight
-        uint16_t number;
-        int64_t deadline_ms;
-    } curfew_clear;
+    struct {                    // extending the deep key into a curfew record's entries, from
+        // a reading of the flap's own memory and times and on/off state known some other way
+        // to be the real ones (rec_extend_curfew_key); nothing of its own kept, see the log
+        bool pending;           // a state request answering it is in flight
+        rec_curfew_entry_t entries[4];
+        char status[96];        // for the user, "" before the first attempt
+    } curfew_resolve;
     struct {                    // the time a flap using records writes in its reports
         int64_t flap_utc;       // 0 until one was read
         int64_t heard_utc;      // the time of the hub when it heard that report
@@ -335,6 +336,10 @@ void flap_refuse_lock(flap_t *f, int mode, const char *reason);
 // A command another hub sends to the flap, heard in listening mode: it teaches the key of
 // its session and where the flap keeps the chips.
 void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t);
+// A readonly request's record number, re-stamped (rec_refresh_number) and sent by the radio
+// side while listening: kept here too, so sync_key's next number does not regress to what was
+// current before that refresh, and a retry a few check-ins later does not repeat one already spent.
+void flap_record_number_used(flap_t *f, uint16_t number);
 // Tries to solve the key of a command reaching further than a setting (a curfew, say), from a
 // capture armed on the listening page (capture.h): the longest command among frames (an
 // ordinary one is always shorter), the report starting with the same record one byte further,
@@ -347,7 +352,7 @@ bool flap_command_key_ready(const flap_t *f);
 // using records is read shortly after.
 void flap_connected(flap_t *f, int64_t now_ms);
 // Reads that memory at once: where the flap keeps each chip and its access. A chip of no
-// configured pet, unless ignored, is added as a new pet (cfg), in a free slot.
+// configured pet is added as a new pet (cfg), in a free slot.
 void flap_read_chips(flap_t *f, int64_t now_ms);
 // Sends the command the official hub sends to set the time of a flap using records, which
 // the flap acknowledges. Its result is time_set.status. The flap takes the time from it, in
@@ -356,15 +361,19 @@ void flap_read_chips(flap_t *f, int64_t now_ms);
 // 0 for the right time.
 void flap_set_time(flap_t *f, int64_t now_ms, int offset_min);
 // Asks the flap for the state of that type and logs, for a minute, what it sends back as far as
-// the key reads it, acknowledging its record. Nothing is stored or changed.
-void flap_request_state(flap_t *f, uint8_t type, int64_t now_ms);
-// Sends a curfew-shaped command to the flap and acknowledges its echo, only to get past byte 24
-// of the command key with rec_solve_further (see hub_capture, rec_build_curfew_clear): what the
-// flap ends up storing is not under control, and it may refuse the command instead. Overwrites
-// the current curfew of the flap either way. Logged, nothing kept here.
-void flap_clear_curfew_memory(flap_t *f, int64_t now_ms);
-// Reports such a command that cannot be sent at all.
-void flap_refuse_curfew_clear(flap_t *f, const char *reason);
+// the key reads it, acknowledging its record. Nothing is stored or changed. False if it could
+// not be sent at all (logged already).
+bool flap_request_state(flap_t *f, uint8_t type, int64_t now_ms);
+// Asks the flap for its curfew (flap_request_state) and tracks that request's own outcome in
+// curfew_read.status, since probe_curfew updates curfew_read for either this or
+// flap_resolve_curfew_key's own probe, and that one already has its own status to speak for it.
+void flap_read_curfew(flap_t *f, int64_t now_ms);
+// Reads the flap's curfew memory and extends the deep key as far as entries (the times and
+// on/off state known some other way, e.g. through the official hub, to be the real ones) and
+// that reading agree past where the key already reaches (rec_extend_curfew_key): needs a deep
+// key already solved at least that far (flap_solve_further, from a capture of some command
+// reaching into the curfew record). Nothing of its own kept; curfew_resolve.status reports it.
+void flap_resolve_curfew_key(flap_t *f, const rec_curfew_entry_t entries[4], int64_t now_ms);
 // Reports such a command that cannot be sent at all.
 void flap_refuse_time(flap_t *f, const char *reason);
 // Reports such a reading that cannot be started at all.
@@ -392,6 +401,8 @@ int flap_pet_access(const flap_t *f, int slot);
 // "Unlocked", "Indoor only", "Keep Out", "Locked", or "unknown".
 const char *flap_access_name(int access);
 int flap_access_from_name(const char *name);        // -1 if not an access name
+// flap_access_name of a raw setting value (rec_setting_t.value), "removed" for REC_DELETED
+const char *flap_setting_access_name(uint8_t value);
 // Sets the location of a known pet by hand, e.g. after it used another door. False if the pet
 // is unknown or the location is neither FLAP_LOC_INSIDE nor FLAP_LOC_OUTSIDE.
 bool flap_set_pet_location(flap_t *f, int slot, int location, flap_time_t t);
@@ -413,8 +424,6 @@ int flap_passage_dir(const flap_t *f, const flap_passage_t *p);
 // passages are read, whatever they tell. Only for a passage whose chip is that of a pet and
 // whose direction cannot be read. False otherwise, or if the passage is no longer kept.
 bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir);
-// Forgets every direction and chip key.
-void flap_reset_calibration(flap_t *f);
 // "1:250268500000001,2:0a1b2c3d4e" -> cfg->numbers: 15 digits for a microchip (country
 // and number), 10 hexadecimal digits for another tag; spaces, dots and dashes are
 // ignored. False on a malformed entry, a bad slot or a number used twice.
@@ -423,20 +432,13 @@ bool flap_parse_chips(const char *spec, flap_cfg_t *cfg);
 bool flap_parse_chip(const char *text, uint8_t number[FLAP_CHIP_LEN]);
 // cfg->numbers -> "1:250268500000001,2:0a1b2c3d4e", the inverse of flap_parse_chips.
 void flap_format_chips(const flap_cfg_t *cfg, char *out, size_t len);
-// "250268500000001,0a1b2c3d4e" -> cfg->ignored, the chips of forgotten pets. False on a
-// malformed entry, which is left out, or beyond FLAP_MAX_IGNORED.
-bool flap_parse_ignored(const char *spec, flap_cfg_t *cfg);
-// cfg->ignored -> "250268500000001,0a1b2c3d4e", the inverse of flap_parse_ignored.
-void flap_format_ignored(const flap_cfg_t *cfg, char *out, size_t len);
 // The numeric ISO 3166 code starting the microchip numbers of a country ("FR" -> 250),
 // 0 if unknown.
 uint16_t flap_country_number(const char *alpha2);
-// The chip numbers read from the flap that no pet has yet, and are not ignored: at most max,
-// returns the count.
+// The chip numbers read from the flap that no pet has yet: at most max, returns the count.
 int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max);
 // Adds the pet of a chip number: to the slot already holding it, else to the pet of that
-// name without a number, else to a free slot. An ignored chip is no longer ignored. Returns
-// the slot, 0 if refused.
+// name without a number, else to a free slot. Returns the slot, 0 if refused.
 int flap_add_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], const char *name);
 // A chip number as written on its papers, in one of the two forms above.
 void flap_format_chip(const uint8_t number[FLAP_CHIP_LEN], char out[FLAP_CHIP_TEXT]);
@@ -477,10 +479,10 @@ int flap_location_from_name(const char *name);      // "inside" or "outside", -1
 bool flap_pet_known(const flap_t *f, int slot);
 // The configured name, "Pet <slot>" without one, "unknown" for slot 0.
 void flap_pet_name(const flap_t *f, int slot, char *out, size_t len);
-// Names a pet. An empty name forgets the pet, with its chip number and location, and ignores
-// that chip: reading the flap no longer adds it as a pet. The default name "Pet <slot>" only
-// removes its name. False if the slot or the name is invalid (31
-// bytes at most, no comma nor control character).
+// Names a pet. An empty name forgets the pet, with its chip number and location: reading the
+// flap adds it again as a new pet if its chip is still there. The default name "Pet <slot>"
+// only removes its name. False if the slot or the name is invalid (31 bytes at most, no comma
+// nor control character).
 bool flap_rename_pet(flap_t *f, int slot, const char *name);
 // pets[] -> "1:Luna,2:Milo", the inverse of flap_parse_pets.
 void flap_format_pets(const flap_cfg_t *cfg, char *out, size_t len);

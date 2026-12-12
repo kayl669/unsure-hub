@@ -57,9 +57,9 @@ static bool on_write(void *ctx, uint16_t reg, uint8_t val)
     return true;
 }
 static void on_revoke(void *ctx) { (void)ctx; spy.revoked++; }
-static bool on_record(void *ctx, const uint8_t *frame, size_t n, bool background)
+static bool on_record(void *ctx, const uint8_t *frame, size_t n, bool background, bool readonly)
 {
-    (void)ctx;
+    (void)ctx, (void)readonly;
     if (spy.record_busy) return false;
     if (background) {
         CHECK(n == REC_REQUEST_LEN);
@@ -734,32 +734,8 @@ static void test_rename_and_unnamed_pets(void)
     CHECK(slot && (f.cfg.numbered & (1u << (slot - 1))));
     CHECK(flap_rename_pet(&f, slot, "   "));
     CHECK(!flap_pet_known(&f, slot) && !(f.cfg.numbered & (1u << (slot - 1))));
-    // its chip is ignored, until a pet has it again
-    CHECK(f.cfg.ignored_count == 1 && !memcmp(f.cfg.ignored[0], NUMBER, FLAP_CHIP_LEN));
-    CHECK(flap_add_pet(&f, NUMBER, "Felix") && f.cfg.ignored_count == 0);
-}
-
-static void test_ignored_chips_are_stored(void)
-{
-    flap_cfg_t cfg;
-    char list[136];
-    CHECK(flap_parse_ignored("250.268500000001, 0a1b2c3d4e,,", &cfg) && cfg.ignored_count == 2);
-    flap_format_ignored(&cfg, list, sizeof list);
-    CHECK(!strcmp(list, "250268500000001,0a1b2c3d4e"));
-    CHECK(flap_parse_ignored("", &cfg) && cfg.ignored_count == 0);
-    // a malformed entry is left out, the others are kept
-    CHECK(!flap_parse_ignored("12345,0a1b2c3d4e", &cfg) && cfg.ignored_count == 1);
-
-    // the stored list holds them all; beyond, the oldest gives way
-    flap_t f = make(false, false);
-    for (int i = 1; i <= FLAP_MAX_IGNORED + 1; i++) {
-        const uint8_t number[FLAP_CHIP_LEN] = { (uint8_t)i, 0, 0, 0, 0x80, 0x3e };    // 250...
-        CHECK(flap_add_pet(&f, number, "Felix") == 3 && flap_rename_pet(&f, 3, ""));
-    }
-    CHECK(f.cfg.ignored_count == FLAP_MAX_IGNORED && f.cfg.ignored[0][0] == 2);
-    flap_format_ignored(&f.cfg, list, sizeof list);
-    CHECK(strlen(list) == FLAP_MAX_IGNORED * 16 - 1 && list[strlen(list) - 1] == '9');
-    CHECK(flap_parse_ignored(list, &cfg) && !memcmp(cfg.ignored, f.cfg.ignored, sizeof cfg.ignored));
+    // nothing keeps its chip from being added again right away
+    CHECK(flap_add_pet(&f, NUMBER, "Felix"));
 }
 
 // One record of a long report: a pet at the flap. `event` makes the record unique.
@@ -905,7 +881,7 @@ static void test_long_report_repeats_and_second_record(void)
     CHECK(!flap_label_passage(&f, 0, FLAP_DIR_IN));
 }
 
-static void test_records_without_chip_move_nobody_and_reset(void)
+static void test_records_without_chip_move_nobody(void)
 {
     flap_t f = make_numbered();
     send_pets_and_blank(&f, 1, 0x60);
@@ -918,10 +894,6 @@ static void test_records_without_chip_move_nobody_and_reset(void)
     // even with the bytes of a direction, such a record moves nobody
     send_one(&f, 4, BLANK, 0x60, 60000);
     CHECK(spy.events == 0 && f.st.location[0] == FLAP_LOC_UNKNOWN);
-
-    f.dirty = false;
-    flap_reset_calibration(&f);
-    CHECK(f.dirty && flap_passage_slot(&f, newest(&f)) == 0 && flap_passage_dir(&f, &f.passages[0]) == -1);
 }
 
 // The calibration is the key of the direction bytes: a pet which did not go through is read too.
@@ -1115,9 +1087,6 @@ static void test_chip_key_follows_the_session_and_survives_reboots(void)
     send_one(&g, 5, BLANK, 0x62, 21000);
     CHECK(flap_passage_slot(&g, &g.passages[1]) == 2);
     other_session = false;
-
-    flap_reset_calibration(&g);
-    CHECK(!g.st.chip_key.known && flap_passage_slot(&g, newest(&g)) == 0);
 }
 
 static flap_t make_unnumbered(const char *country)
@@ -1671,7 +1640,7 @@ static void test_chips_read_after_the_flap_connects(void)
 }
 
 // The chip of a forgotten pet stays out of the pets at the next reading, as after a restart.
-static void test_chip_reading_leaves_ignored_chips_out(void)
+static void test_chip_reading_adds_a_forgotten_pet_back(void)
 {
     flap_t f = make_records(true);
     flap_read_chips(&f, 0);
@@ -1679,25 +1648,19 @@ static void test_chip_reading_leaves_ignored_chips_out(void)
     feed_place(&f, 0x0184, TAG, REC_INDOOR, 3, 20000);
     flap_tick(&f, utc_at(UTC + 20), 20000 + FLAP_LIST_STEP_MS);
     CHECK(flap_pet_known(&f, 3) && !strncmp(f.list.status, "1 chips read", 12));
-    CHECK(flap_rename_pet(&f, 3, "") && f.cfg.ignored_count == 1);
+    CHECK(flap_rename_pet(&f, 3, ""));
 
     flap_t g;
     flap_init(&g, &f.cfg, &OPS, &f.st);
-    CHECK(g.cfg.ignored_count == 1);
     flap_tick(&g, utc_at(UTC + 100), 100000);
     flap_read_chips(&g, 100000);
     CHECK(!strcmp(g.list.status, "reading"));
     feed_answer(&g, g.st.records.key.number, 0x0190, 110000);
     feed_place(&g, 0x0191, TAG, REC_INDOOR, 3, 120000);
-    CHECK(!flap_pet_known(&g, 3) && g.cfg.numbered == 3 && g.cfg.ignored_count == 1);
-    uint8_t fresh[4][FLAP_CHIP_LEN];
-    CHECK(flap_new_chips(&g, fresh, 4) == 0);
+    // nothing keeps its chip from being added back under a default name, its access known already
+    CHECK(flap_pet_known(&g, 3) && !memcmp(g.cfg.numbers[2], TAG, FLAP_CHIP_LEN) && flap_pet_access(&g, 3) == 1);
     flap_tick(&g, utc_at(UTC + 120), 120000 + FLAP_LIST_STEP_MS);
     CHECK(!strncmp(g.list.status, "1 chips read", 12));
-
-    // naming it adds it back, and its access is known
-    CHECK(flap_add_pet(&g, g.cfg.ignored[0], "Tag") == 3 && g.cfg.ignored_count == 0);
-    CHECK(!memcmp(g.cfg.numbers[2], TAG, FLAP_CHIP_LEN) && flap_pet_access(&g, 3) == 1);
 }
 
 // A passage made during the reading comes in the report of a place, after its record.
@@ -1962,44 +1925,87 @@ static void test_state_request(void)
     CHECK(!f.probe.pending);
 }
 
-// Clearing the curfew a flap using records keeps itself: only to get an echo a capture can
-// solve the deep key from (see test_record.c, rec_build_curfew_clear).
-static void test_curfew_memory_cleared(void)
+// A report answering a state request of type REC_CURFEW: an acknowledgement record (11 bytes
+// from its own type byte) then the curfew record (52 bytes from its own, entries at byte 35),
+// enciphered throughout with key() past REC_KEY_LEN too, as if it were the deep key's own reach.
+static void curfew_memory_report(const rec_curfew_entry_t entries[4], uint8_t raw[80])
+{
+    rec_key_t zero = { .valid = 1 };
+    uint8_t cmd[REC_CURFEW_LEN];
+    rec_build_curfew(&zero, 1, UTC, entries, cmd);
+    uint8_t plain[80] = { 0 };
+    plain[4] = 80 - 2;
+    plain[6] = 11;
+    plain[18] = 52;
+    plain[19] = REC_CURFEW;
+    memcpy(plain + 35, cmd + 22, 36);
+    raw[0] = 0x01;
+    raw[1] = 0x55;
+    memcpy(raw + 2, HDR, 2);
+    for (size_t i = 4; i < 80; i++) raw[i] = (uint8_t)(plain[i] ^ key((int)i));
+    raw[5] = 0x42;
+}
+
+static void test_resolve_curfew_key(void)
 {
     flap_t f = make_records(true);
     f.utc = UTC;
-    spy.records = spy.backgrounds = 0;
-    flap_clear_curfew_memory(&f, 0);
-    CHECK(spy.records == 1 && f.curfew_clear.pending && f.curfew_clear.number == 101 &&
-          f.st.records.key.number == 101);
-    // type REC_CURFEW, 00 and the 44 bytes of data are at offset 14 of the plain command
-    uint8_t plain[REC_CURFEW_LEN];
-    for (int i = 4; i < REC_CURFEW_LEN; i++) {
-        plain[i] = spy.record[i] ^ (i < REC_KEY_LEN ? f.st.records.key.k[i] : 0);
+    rec_curfew_entry_t entries[4] = {
+        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
+        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
+        { .start_hour = 2, .start_min = 30, .end_hour = 2, .end_min = 45, .on = false },
+        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
+    };
+
+    // jumps straight to the entries from the command key alone: no deep key needed up front
+    spy.backgrounds = 0;
+    flap_resolve_curfew_key(&f, entries, 0);
+    CHECK(spy.backgrounds == 1 && f.curfew_resolve.pending && strstr(f.curfew_resolve.status, "reading"));
+
+    uint8_t raw[80];
+    curfew_memory_report(entries, raw);
+    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
+    CHECK(!f.curfew_resolve.pending);
+    CHECK(f.deep.key.valid && f.deep.key.entries_at == 35 && f.deep.key.entries_known == 36);
+    CHECK(f.deep.key.reach == REC_KEY_LEN);    // the command key's own: never grown by a jump
+    CHECK(strstr(f.curfew_resolve.status, "36"));
+    // read straight back with the key just extended
+    CHECK(f.curfew_read.got);
+    for (int i = 0; i < 4; i++) {
+        CHECK(f.curfew_read.reach[i] == 9);
+        CHECK(f.curfew_read.entries[i].on == entries[i].on);
+        CHECK(f.curfew_read.entries[i].start_min == entries[i].start_min);
     }
-    CHECK(plain[6] == REC_CURFEW && !plain[7]);
-    // a second one waits for the first
-    flap_clear_curfew_memory(&f, 0);
-    CHECK(spy.records == 1);
+    // the probe stays open a minute for further answers: wait it out before asking again
+    flap_tick(&f, utc_at(UTC + 70), 5000 + 61000);
+    CHECK(!f.probe.pending);
 
-    // the flap's echo (its own record, not wrapped in an acknowledgement) is acked in turn
-    uint8_t p[60] = { 0 };
-    p[6] = 52;
-    p[7] = REC_CURFEW;
-    p[9] = 0x66;
-    feed_report(&f, p, sizeof p, 5000);
-    CHECK(!f.curfew_clear.pending && spy.records == 1 && spy.backgrounds == 1);
-    CHECK(spy.background[0] == 0x01 && spy.background[2] == (HDR[0] ^ 0x07) && spy.background[3] == HDR[1]);
-    uint8_t ack_plain[REC_ACK_LEN];
-    for (int i = 4; i < REC_ACK_LEN; i++) ack_plain[i] = spy.background[i] ^ f.st.records.key.k[i];
-    CHECK(!ack_plain[6] && ack_plain[8] == 0x66 && ack_plain[14] == REC_CURFEW);
+    // run again with the same, now fully known, entries: nothing more to solve
+    flap_resolve_curfew_key(&f, entries, 70000);
+    curfew_memory_report(entries, raw);
+    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 75), 75000);
+    CHECK(strstr(f.curfew_resolve.status, "nothing more"));
+    flap_tick(&f, utc_at(UTC + 140), 70000 + 61000);
+    CHECK(!f.probe.pending);
 
-    // it ends after a timeout if the flap never answers
-    flap_clear_curfew_memory(&f, 6000);
-    CHECK(f.curfew_clear.pending);
-    flap_tick(&f, utc_at(UTC + 20), 6000 + FLAP_CMD_TIMEOUT_MS);
-    CHECK(!f.curfew_clear.pending);
+    // a wrong table disagrees with what the flap already confirmed
+    rec_curfew_entry_t wrong[4];
+    memcpy(wrong, entries, sizeof wrong);
+    wrong[0].start_min = 59;
+    flap_resolve_curfew_key(&f, wrong, 140000);
+    curfew_memory_report(entries, raw);
+    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 145), 145000);
+    CHECK(strstr(f.curfew_resolve.status, "wrong table"));
+    flap_tick(&f, utc_at(UTC + 210), 140000 + 61000);
+    CHECK(!f.probe.pending);
+
+    // no answer from the flap in time
+    flap_resolve_curfew_key(&f, entries, 210000);
+    CHECK(f.curfew_resolve.pending);
+    flap_tick(&f, utc_at(UTC + 280), 210000 + 61000);
+    CHECK(!f.curfew_resolve.pending && strstr(f.curfew_resolve.status, "no answer"));
 }
+
 
 static void test_set_time_failures(void)
 {
@@ -2484,7 +2490,7 @@ int main(void)
     test_16b_battery_updates_lock();
     test_curfew_schedule_and_telemetry();
     test_state_request();
-    test_curfew_memory_cleared();
+    test_resolve_curfew_key();
     test_records_curfew_other_windows();
     test_command_status_failures();
     test_curfew_written_into_the_flap();
@@ -2503,11 +2509,10 @@ int main(void)
     test_clock_sync_on_dst_and_wrong_flap_clock();
     test_clock_sync_failures();
     test_rename_and_unnamed_pets();
-    test_ignored_chips_are_stored();
     test_long_report_needs_a_chip_number_and_a_direction();
     test_long_report_labelled_when_coming_in();
     test_long_report_repeats_and_second_record();
-    test_records_without_chip_move_nobody_and_reset();
+    test_records_without_chip_move_nobody();
     test_calibration_reads_a_pet_which_stays();
     test_calibration_told_by_a_pet_which_stays();
     test_calibration_belongs_to_a_session_and_survives_reboots();
@@ -2535,7 +2540,7 @@ int main(void)
     test_chip_reading_gives_way_to_commands();
     test_chip_reading_without_answer_or_key();
     test_chip_reading_without_a_free_pet();
-    test_chip_reading_leaves_ignored_chips_out();
+    test_chip_reading_adds_a_forgotten_pet_back();
     test_chip_reading_goes_on_when_a_passage_joins_a_report();
     test_records_unchanged_setting_is_confirmed();
     test_set_time_is_sent_and_acknowledged();

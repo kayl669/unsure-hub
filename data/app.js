@@ -21,10 +21,19 @@ function flapClockText(clock, records) {
     return 'waiting for enough hourly clock reports (up to 9 hours)';
 }
 
-function commandKeyText(key) {
+// key.ready already means key.session matches the flap's current one (flap_command_key_ready).
+// capture (capture.h) is the *deeper* key, reaching past this one (needed for the curfew): it
+// only ever arms once this key is ready (bridge_tick), so its progress belongs on this same line.
+function commandKeyText(key, session, capture, listening) {
     if (!key) return 'none: needed by some flaps, see Listening mode';
-    if (key.ready) return `ready (session ${key.session})`;
-    return `of session ${key.session}, which the flap has left: capture it again`;
+    if (!key.ready) {
+        const now = session ? session.id : 'unknown';
+        return `out of sync: captured for session ${key.session}, flap now on ${now} — capture it again`;
+    }
+    if (!listening) return 'ready';
+    if (capture.armed) return `ready, capturing the curfew key: ${capture.frames.length} kept (3 needed)`;
+    if (capture.frames.length) return 'ready, curfew key capture done';
+    return 'ready';
 }
 
 // Buttons telling where a pet is, when it did not use the flap.
@@ -193,7 +202,6 @@ function showControls(s) {
     const ready = !s.command_key || s.command_key.ready;
     showLock(s, ready);
     showCurfew(s, ready);
-    document.getElementById('access-note').hidden = !s.command_key;
     // only a flap using records tells its chips
     document.getElementById('chip-controls').hidden = !s.command_key;
     const reading = s.chip_reading === 'reading';
@@ -206,9 +214,11 @@ function showControls(s) {
     setText('time-state', s.time_set ?? 'sends what the other hub sends: UTC, no time zone');
     document.getElementById('curfew-read-controls').hidden = !s.command_key;
     document.getElementById('curfew-read-button').disabled = !s.command_key?.ready;
+    setText('curfew-read-state', s.curfew_read_status ?? '');
     showCurfewMemory(s);
-    document.getElementById('curfew-clear-controls').hidden = !s.command_key;
-    document.getElementById('curfew-clear-button').disabled = !s.command_key?.ready;
+    document.getElementById('curfew-resolve-controls').hidden = !s.command_key;
+    document.getElementById('curfew-resolve-button').disabled = !s.command_key?.ready;
+    setText('curfew-resolve-state', s.curfew_resolve_status ?? 'type in the flap\'s real curfew, known some other way, to solve more of the key');
     const clock = s.record_clock;
     document.getElementById('clock-state').hidden = !clock;
     if (clock) {
@@ -270,17 +280,6 @@ function passageRow(passage) {
             element('button', {type: 'submit', className: 'btn btn-light btn-small'}, 'Set')));
     }
     return row;
-}
-
-function showCalibration(calibration) {
-    const lines = calibration.directions.map(d => `Record ${d.record}: going out ${d.out}, coming in ${d.in}`);
-    if (lines.length) lines.unshift(`Flap session ${calibration.session}`);
-    if (calibration.readable.length) {
-        lines.unshift(`Chip numbers readable (session ${calibration.key_session}): `
-            + `record ${calibration.readable.join(' and ')}`);
-    }
-    document.getElementById('calibration').replaceChildren(
-        ...(lines.length ? lines : ['Nothing yet']).map(text => element('div', {}, text)));
 }
 
 let shownPassages = '';
@@ -347,39 +346,12 @@ function showHeard(s) {
         element('tbody', {}, ...rows)));
 }
 
-let shownCapture = '';
-
-// A command of a hub, the report of the flap answering it, or its acknowledgement, frozen by
-// an armed capture.
+// The last result of solving the curfew's deeper key (capture.h), if any: its progress now
+// shows on the Command key line itself (commandKeyText), since one follows the other.
 function showCapture(s) {
-    const c = s.capture;
-    const armButton = document.getElementById('capture-arm-button');
-    const clearButton = document.getElementById('capture-clear-button');
-    const solveButton = document.getElementById('capture-solve-button');
-    armButton.disabled = !s.listening || c.armed;
-    clearButton.disabled = !c.frames.length && !c.armed;
-    // solving does not need the capture to be done: once a command, its report and its
-    // acknowledgement are among the frames, it works whether or not more keep arriving
-    solveButton.disabled = c.frames.length < 3;
-    setText('capture-state', !s.listening ? 'off, start listening first'
-        : c.armed ? `armed, ${c.frames.length} kept (3 needed to solve)` : c.frames.length ? 'done' : 'off');
     const solved = document.getElementById('capture-solved');
-    solved.hidden = !c.solved;
-    solved.textContent = c.solved ?? '';
-    const content = JSON.stringify(c);
-    const list = document.getElementById('capture-frames');
-    if (content === shownCapture || list.contains(document.activeElement)) return;
-    shownCapture = content;
-    if (!c.frames.length) {
-        list.textContent = c.armed ? 'Waiting for a command, its report and its acknowledgement…' : '';
-        return;
-    }
-    const title = text => element('th', {}, text);
-    const rows = c.frames.map(f => element('tr', {},
-        element('td', {}, f.tag), element('td', {}, String(f.len)), element('td', {}, element('code', {}, f.hex))));
-    list.replaceChildren(element('table', {className: 'pets'},
-        element('thead', {}, element('tr', {}, title('Frame'), title('Bytes'), title('Hex'))),
-        element('tbody', {}, ...rows)));
+    solved.hidden = !s.capture.solved;
+    solved.textContent = s.capture.solved ?? '';
 }
 
 function showListening(s) {
@@ -404,7 +376,7 @@ function showStatus(s) {
     setText('time', s.time ?? 'waiting for NTP');
     setText('session', sessionText(s.session, s.command_key));
     setText('flap-clock', flapClockText(s.flap_clock, s.command_key));
-    setText('command-key', commandKeyText(s.command_key));
+    setText('command-key', commandKeyText(s.command_key, s.session, s.capture, s.listening));
     setText('command-status', s.command_status);
     setText('battery', s.battery ? `${s.battery.volts.toFixed(2)} V (${s.battery.pct} %)` : 'waiting');
     setText('last-event', s.last_event);
@@ -414,10 +386,7 @@ function showStatus(s) {
     clearTimeout(soon);
     if (s.command_status.startsWith('sending')) soon = setTimeout(refreshStatus, 3000);
     showChips('new-chips', s.new_chips, 'New chip');
-    showChips('ignored-list', s.ignored_chips, 'Chip');
-    document.getElementById('ignored-chips').hidden = !s.ignored_chips.length;
     showPassages(s);
-    showCalibration(s.calibration);
 }
 
 async function refreshStatus() {
@@ -520,8 +489,8 @@ document.getElementById('save-log').addEventListener('click', saveLog);
 document.getElementById('pets').addEventListener('submit', event => {
     const name = event.target.elements.namedItem('name');
     if (name && !name.value.trim()
-        && !confirm(`Forget ${event.submitter.dataset.pet}: its name, chip and position? Its chip is then `
-            + 'ignored: reading the flap no longer adds it, and Ignored chips can add it back.')) {
+        && !confirm(`Forget ${event.submitter.dataset.pet}: its name, chip and position? Reading the flap adds `
+            + 'it again as a new pet if its chip is still there.')) {
         event.preventDefault();
     }
     if (event.submitter?.name === 'remove'
@@ -555,9 +524,54 @@ document.getElementById('listen').addEventListener('submit', event => {
         event.preventDefault();
     }
 });
-document.getElementById('reset-calibration').addEventListener('submit', event => {
-    if (!confirm('Forget every direction told, and how the chip numbers are read?')) event.preventDefault();
-});
+// The curfew-resolve table is never sent back by the hub (nothing of it is kept there): kept
+// in the browser instead, so what was typed in survives a reload of the page.
+const CURFEW_RESOLVE_STORAGE = 'curfewResolveTimes';
+
+function curfewResolveFields() {
+    return [...document.getElementById('curfew-resolve-table').querySelectorAll('input')];
+}
+
+function saveCurfewResolveTable() {
+    const data = {};
+    curfewResolveFields().forEach(input => {
+        data[input.name] = input.type === 'checkbox' ? input.checked : input.value;
+    });
+    localStorage.setItem(CURFEW_RESOLVE_STORAGE, JSON.stringify(data));
+}
+
+function restoreCurfewResolveTable() {
+    let saved;
+    try { saved = JSON.parse(localStorage.getItem(CURFEW_RESOLVE_STORAGE)); } catch { saved = null; }
+    if (!saved) return;
+    curfewResolveFields().forEach(input => {
+        if (!(input.name in saved)) return;
+        if (input.type === 'checkbox') input.checked = saved[input.name];
+        else input.value = saved[input.name];
+    });
+}
+
+restoreCurfewResolveTable();
+document.getElementById('curfew-resolve-table').addEventListener('input', saveCurfewResolveTable);
+
+// Every button here is a plain form submit, reloading the page: remembers the scroll position
+// and which <details> sections were open across that reload, so clicking one does not also
+// throw the view back to the top with everything collapsed to its default.
+function saveViewState() {
+    sessionStorage.setItem('scrollY', String(window.scrollY));
+    const open = [...document.querySelectorAll('details[id]')].filter(d => d.open).map(d => d.id);
+    localStorage.setItem('openSections', JSON.stringify(open));
+}
+function restoreViewState() {
+    let open;
+    try { open = JSON.parse(localStorage.getItem('openSections')); } catch { open = null; }
+    if (open) document.querySelectorAll('details[id]').forEach(d => { d.open = open.includes(d.id); });
+    const y = sessionStorage.getItem('scrollY');
+    if (y !== null) window.scrollTo(0, Number(y));
+}
+document.addEventListener('submit', saveViewState);
+restoreViewState();
+
 refreshStatus();
 setInterval(refreshStatus, 10000);
 setInterval(refreshLog, 3000);

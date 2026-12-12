@@ -3,7 +3,7 @@
 #include <string.h>
 
 // frame control field: frame type, addressing modes
-enum { MAC_BEACON = 0, MAC_DATA = 1, MAC_COMMAND = 3 };
+enum { MAC_BEACON = 0, MAC_DATA = 1, MAC_ACK = 2, MAC_COMMAND = 3 };
 enum { ADDR_NONE = 0, ADDR_SHORT = 2, ADDR_LONG = 3 };
 
 typedef struct {
@@ -11,6 +11,7 @@ typedef struct {
     const uint8_t *dst, *src;    // long addresses; dst is NULL for any other destination
     const uint8_t *payload;
     size_t len;
+    uint8_t seq;                 // MAC header sequence number (not the record one in payload)
 } mac_t;
 
 // Reads the header of a frame of the network: the flap and its hub both send with their
@@ -18,10 +19,17 @@ typedef struct {
 static bool parse_mac(const uint8_t *d, size_t len, uint16_t pan, mac_t *m)
 {
     if (len < 3) return false;
+    m->seq = d[2];
     unsigned fcf = d[0] | (d[1] << 8);
     unsigned dam = (fcf >> 10) & 3, sam = (fcf >> 14) & 3;
     bool compressed = (fcf & 0x40) != 0;    // no source network: that of the destination
     m->type = fcf & 7;
+    if (m->type == MAC_ACK) {    // no addressing at all: just the sequence number it acks
+        m->dst = m->src = NULL;
+        m->payload = NULL;
+        m->len = 0;
+        return true;
+    }
     if (m->type != MAC_BEACON && m->type != MAC_DATA && m->type != MAC_COMMAND) return false;
     if (sam != ADDR_LONG || (dam != ADDR_NONE && dam != ADDR_SHORT && dam != ADDR_LONG)) return false;
     size_t o = 3;
@@ -144,11 +152,20 @@ listen_frame_t listen_parse(listen_t *l, const uint8_t *frame, size_t len, uint1
     listen_frame_t f = { .from = LISTEN_IGNORED };
     mac_t m;
     if (!parse_mac(frame, len, pan, &m)) return f;
+    if (m.type == MAC_ACK) {    // no sender address to tell whom it acks: by the DSN instead
+        f.from = LISTEN_UNKNOWN;
+        f.tag = "mac-ack ";
+        f.seq = m.seq;
+        f.payload = frame + 2;    // the DSN it acks, logged as its one byte of "payload"
+        f.len = 1;
+        return f;
+    }
     f.from = sender(l, &m);
     f.payload = m.payload;
     f.len = m.len;
     f.src = m.src;
     f.dst = m.dst;
+    f.seq = m.seq;
     if (f.from == LISTEN_FLAP) {
         f.tag = flap_tag(l, &m);
         f.report = m.type == MAC_DATA && m.payload[0] == 0x01 && m.len > 2;

@@ -111,38 +111,9 @@ void flap_pet_name(const flap_t *f, int slot, char *out, size_t len)
     else snprintf(out, len, "Pet %d", slot);
 }
 
-static int ignored_index(const flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
-{
-    for (int i = 0; i < cfg->ignored_count; i++) {
-        if (!memcmp(cfg->ignored[i], number, FLAP_CHIP_LEN)) return i;
-    }
-    return -1;
-}
-
-// Adds a chip to the ignored ones, the oldest giving way when they are too many.
-static void ignore_chip(flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
-{
-    if (ignored_index(cfg, number) >= 0) return;
-    if (cfg->ignored_count == FLAP_MAX_IGNORED) {
-        memmove(cfg->ignored[0], cfg->ignored[1], sizeof cfg->ignored - sizeof cfg->ignored[0]);
-        cfg->ignored_count--;
-    }
-    memcpy(cfg->ignored[cfg->ignored_count++], number, FLAP_CHIP_LEN);
-}
-
-static void unignore_chip(flap_cfg_t *cfg, const uint8_t number[FLAP_CHIP_LEN])
-{
-    int i = ignored_index(cfg, number);
-    if (i < 0) return;
-    memmove(cfg->ignored[i], cfg->ignored[i + 1], (size_t)(cfg->ignored_count - i - 1) * FLAP_CHIP_LEN);
-    cfg->ignored_count--;
-    memset(cfg->ignored[cfg->ignored_count], 0, FLAP_CHIP_LEN);
-}
-
-// Forgets a pet: its name, chip number and location. Its chip is ignored from then on.
+// Forgets a pet: its name, chip number and location.
 static void erase_pet(flap_t *f, int slot)
 {
-    if (f->cfg.numbered & BIT_(slot - 1)) ignore_chip(&f->cfg, f->cfg.numbers[slot - 1]);
     memset(f->cfg.pets[slot - 1], 0, FLAP_NAME_LEN);
     f->cfg.numbered &= (uint8_t)~BIT_(slot - 1);
     memset(f->cfg.numbers[slot - 1], 0, FLAP_CHIP_LEN);
@@ -343,38 +314,6 @@ void flap_format_chips(const flap_cfg_t *cfg, char *out, size_t len)
         char text[FLAP_CHIP_TEXT];
         flap_format_chip(cfg->numbers[i], text);
         used += (size_t)snprintf(out + used, len - used, "%s%d:%s", used ? "," : "", i + 1, text);
-    }
-}
-
-bool flap_parse_ignored(const char *spec, flap_cfg_t *cfg)
-{
-    memset(cfg->ignored, 0, sizeof cfg->ignored);
-    cfg->ignored_count = 0;
-    bool ok = true;
-    for (const char *p = spec; *p;) {
-        size_t n = strcspn(p, ",");
-        uint8_t number[FLAP_CHIP_LEN];
-        if (strspn(p, " ") >= n) {
-            // an empty entry
-        } else if (!parse_chip(p, n, number) || cfg->ignored_count == FLAP_MAX_IGNORED) {
-            ok = false;
-        } else {
-            ignore_chip(cfg, number);
-        }
-        p += n;
-        if (*p) p++;
-    }
-    return ok;
-}
-
-void flap_format_ignored(const flap_cfg_t *cfg, char *out, size_t len)
-{
-    size_t used = 0;
-    if (len) out[0] = '\0';
-    for (int i = 0; i < cfg->ignored_count && used < len; i++) {
-        char text[FLAP_CHIP_TEXT];
-        flap_format_chip(cfg->ignored[i], text);
-        used += (size_t)snprintf(out + used, len - used, "%s%s", used ? "," : "", text);
     }
 }
 
@@ -917,6 +856,11 @@ static const char *access_name(uint8_t value)
     return value == REC_DELETED ? "removed" : flap_access_name(access_of_value(value));
 }
 
+const char *flap_setting_access_name(uint8_t value)
+{
+    return access_name(value);
+}
+
 // Reports an access request which failed or cannot be sent.
 static void report_pet_failure(flap_t *f, int slot, uint8_t access, const char *reason)
 {
@@ -945,7 +889,7 @@ static void list_send_ack(flap_t *f)
     if (!f->list.ack_due || !f->utc || !flap_command_key_ready(f)) return;
     uint8_t frame[REC_ACK_LEN];
     rec_build_ack(&f->st.records.key, f->list.ack, f->utc, frame);
-    if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) f->list.ack_due = false;
+    if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) f->list.ack_due = false;
 }
 
 // Starts a reading. Returns why it cannot, or NULL.
@@ -958,7 +902,7 @@ static const char *list_start(flap_t *f, int64_t now_ms)
     uint16_t number = (uint16_t)(key->number + 1);
     uint8_t frame[REC_REQUEST_LEN];
     rec_build_list_request(key, number, f->utc, frame);
-    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) {
+    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) {
         return "another command is waiting";
     }
     key->number = number;
@@ -1015,14 +959,9 @@ static void list_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     flog(f, "CHIPS: %s", f->list.status);
 }
 
-// Adds a chip of the flap that no pet has, under the default name of a free slot, unless it
-// is that of a forgotten pet.
+// Adds a chip of the flap that no pet has, under the default name of a free slot.
 static void add_chip_pet(flap_t *f, const uint8_t number[FLAP_CHIP_LEN], unsigned place)
 {
-    if (ignored_index(&f->cfg, number) >= 0) {
-        flog(f, "CHIPS: place %u holds an ignored chip", place);
-        return;
-    }
     // a number which cannot be written in the configuration would not survive a restart
     char text[FLAP_CHIP_TEXT];
     uint8_t back[FLAP_CHIP_LEN];
@@ -1142,7 +1081,7 @@ static const char *send_setting(flap_t *f, rec_setting_t *s, int64_t now_ms)
     s->number = (uint16_t)(key->number + 1);
     uint8_t frame[REC_SETTING_LEN];
     rec_build(key, s, f->utc, frame);
-    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, false)) {
+    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, false, false)) {
         return "another command is waiting";
     }
     list_interrupt(f, now_ms);
@@ -1157,7 +1096,7 @@ void flap_refuse_time(flap_t *f, const char *reason)
     flog(f, "TIME: %s", f->time_set.status);
 }
 
-void flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
+bool flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
 {
     rec_key_t *key = &f->st.records.key;
     const char *why = NULL;
@@ -1167,14 +1106,14 @@ void flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
         why = "another command is waiting";
     if (why) {
         flog(f, "STATE: not sent, %s", why);
-        return;
+        return false;
     }
     uint16_t number = (uint16_t)(key->number + 1);
     uint8_t frame[REC_REQUEST_LEN];
     rec_build_state_request(key, number, f->utc, type, frame);
-    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) {
+    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) {
         flog(f, "STATE: not sent, another command is waiting");
-        return;
+        return false;
     }
     key->number = number;
     f->dirty = true;
@@ -1184,6 +1123,17 @@ void flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
     f->probe.acked = 0;
     f->probe.deadline_ms = now_ms + 60000;
     flog(f, "STATE: request %02x number %u sent", type, number);
+    return true;
+}
+
+void flap_read_curfew(flap_t *f, int64_t now_ms)
+{
+    if (!flap_request_state(f, REC_CURFEW, now_ms)) {
+        snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "failed: another command is waiting");
+        return;
+    }
+    f->curfew_read.pending = true;
+    snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "reading the flap's memory...");
 }
 
 // The plain bytes of a report of the session as far as the key goes, then the rest as received:
@@ -1191,16 +1141,7 @@ void flap_request_state(flap_t *f, uint8_t type, int64_t now_ms)
 static bool describe_report(const flap_t *f, const uint8_t *b, size_t n, uint8_t p[REC_KEY_LEN], char *text,
                             size_t size)
 {
-    size_t known = rec_plain(&f->st.records.key, b, n, p);
-    if (!known) return false;
-    // a record of the flap: its length at byte 6, its type at byte 7 (00 = an acknowledgement)
-    size_t at = (size_t)snprintf(text, size, "%u bytes, record of %u, type %02x:", (unsigned)n, (unsigned)p[6], p[7]);
-    for (size_t i = 4; i < n && at + 4 < size; i++) {
-        // the key stops at REC_KEY_LEN: the rest is as received
-        at += (size_t)snprintf(text + at, size - at, "%s%02x", i == REC_KEY_LEN ? " | " : i == 4 ? " " : "",
-                               i < known ? p[i] : b[i]);
-    }
-    return true;
+    return rec_describe_report(&f->st.records.key, b, n, p, text, size);
 }
 
 // The curfew record of a report answering a state request of type REC_CURFEW, decoded as far
@@ -1209,14 +1150,46 @@ static bool describe_report(const flap_t *f, const uint8_t *b, size_t n, uint8_t
 static void probe_curfew(flap_t *f, const uint8_t *b, size_t n)
 {
     const rec_key_t *key = &f->st.records.key;
+    bool deep_matches = f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1];
+    if (f->curfew_resolve.pending) {
+        f->curfew_resolve.pending = false;
+        // jumps straight to the entries over whatever lies before them, unread -- no capture
+        // needed; only a command long enough to reach them (rec_extend_curfew_key) grows
+        // reach itself, which this never touches
+        int added = rec_jump_curfew_key(&f->deep.key, key, b, n, f->curfew_resolve.entries);
+        if (added == 0 && deep_matches) added = rec_extend_curfew_key(&f->deep.key, b, n, f->curfew_resolve.entries);
+        rec_curfew_entry_t found_entries[4];
+        uint8_t found_reach[4];
+        bool found = rec_read_curfew(key->k, REC_KEY_LEN, b, n, found_entries, found_reach);
+        if (added > 0) {
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status,
+                     "solved %d more byte%s of the entries", added, added == 1 ? "" : "s");
+        } else if (added < 0) {
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status,
+                     "failed: disagreed with what the flap already confirmed -- wrong table?");
+        } else if (found) {
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status,
+                     "failed: nothing more to solve from this reading");
+        } else {
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status,
+                     "failed: no curfew record found in this reading");
+        }
+        flog(f, "CURFEW KEY: %s", f->curfew_resolve.status);
+        f->dirty = true;
+        deep_matches = f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1];
+    }
     const uint8_t *k = key->k;
     size_t reach = REC_KEY_LEN;
-    if (f->deep.key.valid && f->deep.key.hdr[0] == key->hdr[0] && f->deep.key.hdr[1] == key->hdr[1]) {
+    if (deep_matches) {
         k = f->deep.key.k;
         reach = f->deep.key.reach;
+        size_t entries_reach = (size_t)f->deep.key.entries_at + f->deep.key.entries_known;
+        if (f->deep.key.entries_known && entries_reach > reach) reach = entries_reach;
     }
     if (!rec_read_curfew(k, reach, b, n, f->curfew_read.entries, f->curfew_read.reach)) return;
     f->curfew_read.got = true;
+    f->curfew_read.pending = false;
+    f->curfew_read.status[0] = '\0';
     f->dirty = true;
     char line[200] = "";
     size_t at = 0;
@@ -1249,7 +1222,7 @@ static void probe_report(flap_t *f, const uint8_t *b, size_t n, int64_t now_ms)
     if (p[7] == 0 || record == f->probe.acked || !f->utc) return;     // an acknowledgement needs none
     uint8_t frame[REC_ACK_LEN];
     rec_build_ack_of(&f->st.records.key, record, f->utc, p[7], frame);
-    if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true)) f->probe.acked = record;
+    if (f->ops.send_record && f->ops.send_record(f->ops.ctx, frame, sizeof frame, true, true)) f->probe.acked = record;
     (void)now_ms;
 }
 
@@ -1263,7 +1236,7 @@ void flap_set_time(flap_t *f, int64_t now_ms, int offset_min)
     else if (f->pending_target >= 0 || f->pending_pet || f->time_set.pending) why = "another command is waiting";
     if (!why) {
         rec_build_time(key, (uint16_t)(key->number + 1), f->utc + offset_min * 60, frame);
-        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, false)) {
+        if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, false, false)) {
             why = "another command is waiting";
         }
     }
@@ -1295,59 +1268,15 @@ static bool hear_time_ack(flap_t *f, const uint8_t *b, size_t n)
     return true;
 }
 
-void flap_refuse_curfew_clear(flap_t *f, const char *reason)
+void flap_resolve_curfew_key(flap_t *f, const rec_curfew_entry_t entries[4], int64_t now_ms)
 {
-    flog(f, "CURFEW: not cleared, %s", reason);
-}
-
-void flap_clear_curfew_memory(flap_t *f, int64_t now_ms)
-{
-    rec_key_t *key = &f->st.records.key;
-    const char *why = NULL;
-    if (!flap_command_key_ready(f)) why = NO_KEY;
-    else if (!f->utc) why = "the clock is not synchronised";
-    else if (f->pending_target >= 0 || f->pending_pet || f->time_set.pending || f->list.step ||
-             f->probe.pending || f->curfew_clear.pending) {
-        why = "another command is waiting";
-    }
-    if (why) {
-        flap_refuse_curfew_clear(f, why);
+    memcpy(f->curfew_resolve.entries, entries, sizeof f->curfew_resolve.entries);
+    if (!flap_request_state(f, REC_CURFEW, now_ms)) {
+        snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status, "failed: another command is waiting");
         return;
     }
-    uint16_t number = (uint16_t)(key->number + 1);
-    uint8_t frame[REC_CURFEW_LEN];
-    rec_build_curfew_clear(key, number, f->utc, frame);
-    if (!f->ops.send_record || !f->ops.send_record(f->ops.ctx, frame, sizeof frame, false)) {
-        flap_refuse_curfew_clear(f, "another command is waiting");
-        return;
-    }
-    list_interrupt(f, now_ms);
-    key->number = number;
-    f->dirty = true;
-    f->curfew_clear.pending = true;
-    f->curfew_clear.number = number;
-    f->curfew_clear.deadline_ms = now_ms + FLAP_CMD_TIMEOUT_MS;
-    flog(f, "CURFEW: clearing command %u sent", (unsigned)number);
-}
-
-// The flap's direct echo of the curfew-clearing command: a record of its own, not wrapped in an
-// acknowledgement, since the flap always has some curfew to echo back whatever it writes. True
-// if this was it, after acknowledging its record so the flap moves on.
-static bool hear_curfew_clear(flap_t *f, const uint8_t *b, size_t n)
-{
-    rec_key_t *key = &f->st.records.key;
-    if (!f->curfew_clear.pending || rec_report_type(key, b, n) != REC_CURFEW) return false;
-    uint8_t p[REC_KEY_LEN];
-    rec_plain(key, b, n, p);
-    f->curfew_clear.pending = false;
-    flog(f, "CURFEW: cleared, the flap echoed it");
-    if (f->utc) {
-        uint16_t record = (uint16_t)(p[10] << 8 | p[9]);
-        uint8_t frame[REC_ACK_LEN];
-        rec_build_ack_of(key, record, f->utc, REC_CURFEW, frame);
-        if (f->ops.send_record) f->ops.send_record(f->ops.ctx, frame, sizeof frame, true);
-    }
-    return true;
+    f->curfew_resolve.pending = true;
+    snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status, "reading the flap's memory...");
 }
 
 // Sends a lock mode to a flap using records. Returns why it cannot, or NULL.
@@ -1617,6 +1546,15 @@ void flap_hear_command(flap_t *f, const uint8_t *b, size_t n, flap_time_t t)
         // right away if the key already reaches it, or later by replay_pending otherwise
         unsigned i = remember(f, "txcmd", b, n);
         if (current->valid && try_log(f, current, &f->pending.frame[i], "")) f->pending.logged[i] = true;
+    }
+}
+
+void flap_record_number_used(flap_t *f, uint16_t number)
+{
+    rec_key_t *key = &f->st.records.key;
+    if (key->valid && number > key->number) {
+        key->number = number;
+        f->dirty = true;
     }
 }
 
@@ -1918,20 +1856,29 @@ void flap_tick(flap_t *f, flap_time_t t, int64_t now_ms)
     if (f->probe.pending && now_ms >= f->probe.deadline_ms) {
         f->probe.pending = false;
         flog(f, "STATE: no more answers logged");
+        if (f->curfew_resolve.pending) {
+            f->curfew_resolve.pending = false;
+            snprintf(f->curfew_resolve.status, sizeof f->curfew_resolve.status, "failed: no answer from the flap");
+            flog(f, "CURFEW KEY: %s", f->curfew_resolve.status);
+        }
+        if (f->curfew_read.pending) {
+            f->curfew_read.pending = false;
+            snprintf(f->curfew_read.status, sizeof f->curfew_read.status, "failed: no answer from the flap");
+        }
     }
     if (f->time_set.pending && now_ms >= f->time_set.deadline_ms) {
         f->time_set.pending = false;
         snprintf(f->time_set.status, sizeof f->time_set.status, "failed: no answer from the flap");
         flog(f, "TIME: %s", f->time_set.status);
     }
-    if (f->curfew_clear.pending && now_ms >= f->curfew_clear.deadline_ms) {
-        f->curfew_clear.pending = false;
-        flog(f, "CURFEW: not cleared, no answer from the flap");
-    }
     schedule_tick(f, now_ms);
     clock_tick(f, t, now_ms);
     curfew_tick(f, t, now_ms);
     list_tick(f, t, now_ms);
+    if (f->ops.sync_key) {
+        const rec_key_t *key = &f->st.records.key;
+        f->ops.sync_key(f->ops.ctx, key->k, key->number, key->valid);
+    }
 }
 
 // ---- pets ----
@@ -2104,12 +2051,11 @@ static flap_calib_t *calib_for(flap_t *f, const flap_passage_t *p)
     return c;
 }
 
-// Gives a chip number to a pet slot and takes it away from any other, or from the ignored ones.
+// Gives a chip number to a pet slot and takes it away from any other.
 static void set_number(flap_t *f, int slot, const uint8_t number[FLAP_CHIP_LEN])
 {
     uint8_t copy[FLAP_CHIP_LEN];
     memcpy(copy, number, FLAP_CHIP_LEN);    // number may lie in what is cleared below
-    unignore_chip(&f->cfg, copy);
     for (int i = 0; i < FLAP_MAX_PETS; i++) {
         if ((f->cfg.numbered & BIT_(i)) && !memcmp(f->cfg.numbers[i], copy, FLAP_CHIP_LEN)) {
             f->cfg.numbered &= (uint8_t)~BIT_(i);
@@ -2142,16 +2088,6 @@ bool flap_label_passage(flap_t *f, uint32_t id, flap_dir_t dir)
     flog(f, "Passage %u told as %s: direction of record %u calibrated", (unsigned)id, flap_dir_name(dir),
          p->pos + 1u);
     return true;
-}
-
-void flap_reset_calibration(flap_t *f)
-{
-    memset(&f->st.calib, 0, sizeof f->st.calib);
-    memset(&f->st.chip_key, 0, sizeof f->st.chip_key);
-    memset(f->seen, 0, sizeof f->seen);
-    memset(&f->pair, 0, sizeof f->pair);
-    f->dirty = true;
-    flog(f, "Directions and chip keys forgotten");
 }
 
 // Remembers the chip values of the session, to find the key of their position.
@@ -2316,7 +2252,7 @@ int flap_new_chips(const flap_t *f, uint8_t out[][FLAP_CHIP_LEN], int max)
             if (!v->count) continue;
             uint8_t number[FLAP_CHIP_LEN];
             for (int j = 0; j < FLAP_CHIP_LEN; j++) number[j] = v->chip[j] ^ k->key[pos][j];
-            if (is_blank(number) || slot_of_number(f, number) || ignored_index(&f->cfg, number) >= 0) continue;
+            if (is_blank(number) || slot_of_number(f, number)) continue;
             bool listed = false;
             for (int j = 0; j < count; j++) listed = listed || !memcmp(out[j], number, FLAP_CHIP_LEN);
             if (!listed) memcpy(out[count++], number, FLAP_CHIP_LEN);
@@ -2471,7 +2407,6 @@ void flap_handle_frame(flap_t *f, const uint8_t *b, size_t n, flap_time_t t, int
         }
     }
     if (hear_time_ack(f, b, n)) return;
-    if (hear_curfew_clear(f, b, n)) return;
     if (hear_bare_ack(f, b, n)) return;
     if (hear_report(f, b, n, t)) return;    // a setting, not passages
     if (hear_battery(f, b, n, t, now_ms)) return;

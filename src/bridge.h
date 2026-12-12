@@ -21,10 +21,11 @@ void bridge_start(void);
 void bridge_on_frame(const uint8_t *p, int n);
 // A command another hub sends to the flap, heard in listening mode (flap_hear_command).
 void bridge_on_hub_frame(const uint8_t *p, int n);
+// Tells flap.c (flap_record_number_used) the record number listen_frame actually re-stamped and sent.
+void bridge_on_number_used(uint16_t number);
 void bridge_on_tx(bool acked);
 // Calibration of the passages of long reports, see flap_label_passage.
 void bridge_label_passage(uint32_t passage, flap_dir_t dir);
-void bridge_reset_calibration(void);
 // Adds the pet of a chip number read from the flap, see flap_add_pet.
 void bridge_add_pet(const uint8_t number[FLAP_CHIP_LEN], const char *name);
 // Renames a pet; an empty name forgets it (flap_rename_pet).
@@ -52,9 +53,9 @@ void bridge_remove_chip(int slot);
 void bridge_set_time(int offset_min);
 // Asks the flap for the state of a type (flap_request_state), for a test.
 void bridge_request_state(int type);
-// Clears the curfew a flap using records keeps itself (flap_clear_curfew_memory): only to get
-// an echo a capture can solve the deep key from. Overwrites the current curfew of the flap.
-void bridge_clear_curfew_memory(void);
+// Reads the flap's curfew memory and extends the deep key from entries, the times and on/off
+// state known some other way to be the real ones (flap_resolve_curfew_key).
+void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4]);
 // Reads the chips of the memory of the flap now (flap_read_chips).
 void bridge_read_chips(void);
 // Tries to solve the key of a command reaching further than a setting, from the frames frozen

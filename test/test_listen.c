@@ -124,6 +124,33 @@ static void test_check_ins_reports_and_commands(void)
     EXPECT(from_hub(&l, DATA, unheard, sizeof unheard), LISTEN_HUB, "txunknown ");
 }
 
+// The MAC sequence number of a frame, whoever sent it: told apart from any sequence number of
+// its own payload (record.h's own, or the simple counters of a check-in and its replies).
+static void test_mac_sequence_number_is_told(void)
+{
+    listen_t l = { 0 };
+    const uint8_t online[] = { 0x08, 0x10, 0x00, 0xbe, 12, 30 };
+    size_t n = unicast(DATA, PAN, HUB, FLAP, online, sizeof online);
+    frame[2] = 0x37;
+    CHECK(listen_parse(&l, frame, n, PAN, 0).seq == 0x37);
+    n = unicast(DATA, PAN, FLAP, HUB, online, sizeof online);
+    frame[2] = 0xa9;
+    CHECK(listen_parse(&l, frame, n, PAN, 0).seq == 0xa9);
+}
+
+// A radio acknowledgement has no address of its own to say whom it acks, only the sequence
+// number of what it acks -- told anyway, not thrown away as just another ignored frame, to tell
+// whether a sent frame requesting one ever got it.
+static void test_mac_ack_is_told_by_its_sequence_number(void)
+{
+    listen_t l = { 0 };
+    const uint8_t mac_ack[] = { 0x02, 0x00, 0x5c };
+    listen_frame_t f = listen_parse(&l, mac_ack, sizeof mac_ack, PAN, 0);
+    CHECK(f.from == LISTEN_UNKNOWN && f.seq == 0x5c && !strcmp(f.tag, "mac-ack "));
+    CHECK(f.len == 1 && f.payload[0] == 0x5c);
+    CHECK(l.count == 0);    // no address heard: nothing learned of who sent or who it was to
+}
+
 // 0x01 and 0x02 go both ways: they need the sender or the receiver to be known.
 static void test_sender_told_by_the_addresses(void)
 {
@@ -168,9 +195,6 @@ static void test_other_frames_are_ignored(void)
           == LISTEN_IGNORED);
     CHECK(listen_parse(&l, frame, unicast(DATA, 0xffff, HUB, OTHER, online, sizeof online), PAN, 0).from
           == LISTEN_IGNORED);
-    // radio acknowledgement
-    const uint8_t mac_ack[] = { 0x02, 0x00, 0x07 };
-    CHECK(listen_parse(&l, mac_ack, sizeof mac_ack, PAN, 0).from == LISTEN_IGNORED);
     // short source address
     const uint8_t zigbee[] = { 0x61, 0x88, 1, PAN & 0xff, PAN >> 8, 0, 0, 1, 0, 0x08, 0x00 };
     CHECK(listen_parse(&l, zigbee, sizeof zigbee, PAN, 0).from == LISTEN_IGNORED);
@@ -242,6 +266,8 @@ int main(void)
 {
     test_joining_is_logged_like_our_own_frames();
     test_check_ins_reports_and_commands();
+    test_mac_sequence_number_is_told();
+    test_mac_ack_is_told_by_its_sequence_number();
     test_sender_told_by_the_addresses();
     test_a_change_of_hub_is_told();
     test_other_frames_are_ignored();

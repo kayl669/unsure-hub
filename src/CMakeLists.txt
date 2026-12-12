@@ -2,9 +2,7 @@ idf_component_register(
     SRCS "main.c" "hub_config.c" "flap.c" "bridge.c" "web_ui.c" "ota.c" "captive_dns.c" "debug_log.c" "status_led.c"
          "listen.c" "record.c" "capture.c"
     INCLUDE_DIRS "."
-    # web pages; also listed in platformio.ini (board_build.embed_txtfiles)
-    EMBED_TXTFILES "../data/index.html" "../data/config.html" "../data/message.html"
-                   "../data/style.css" "../data/app.js"
+    # web pages; read from their own SPIFFS partition at request time (web_ui.c), not embedded
     REQUIRES nvs_flash esp_wifi esp_netif esp_event ieee802154 lwip app_update esp_coex esp_timer esp_hw_support
-             mqtt json esp_http_server mbedtls mdns led_strip
+             mqtt json esp_http_server mbedtls mdns led_strip spiffs
 )

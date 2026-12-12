@@ -28,10 +28,10 @@
 static const char *TAG = "bridge";
 
 typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
-               MSG_PASSAGE_DIR, MSG_CALIB_RESET, MSG_ADD_PET, MSG_SET_LOCATION,
+               MSG_PASSAGE_DIR, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
                MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_EXTRA, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
-               MSG_SOLVE_FURTHER, MSG_CLEAR_CURFEW_MEMORY } msg_type_t;
+               MSG_SOLVE_FURTHER, MSG_RESOLVE_CURFEW_KEY, MSG_NUMBER_USED } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -610,9 +610,14 @@ static void op_revoke_key(void *ctx)
     hub_clear_key();
 }
 
-static bool op_send_record(void *ctx, const uint8_t *frame, size_t n, bool background)
+static bool op_send_record(void *ctx, const uint8_t *frame, size_t n, bool background, bool readonly)
 {
-    return hub_queue_record(frame, n, background);
+    return hub_queue_record(frame, n, background, readonly);
+}
+
+static void op_sync_key(void *ctx, const uint8_t k[REC_KEY_LEN], uint16_t number, bool valid)
+{
+    hub_sync_key(k, number, valid);
 }
 
 static void op_log(void *ctx, const char *msg)
@@ -649,7 +654,6 @@ static void save_settings(void)
     s_flap.cfg_dirty = false;
     flap_format_pets(&s_flap.cfg, g_cfg.pets, sizeof g_cfg.pets);
     flap_format_chips(&s_flap.cfg, g_cfg.chips, sizeof g_cfg.chips);
-    flap_format_ignored(&s_flap.cfg, g_cfg.ignored, sizeof g_cfg.ignored);
     fmt_hhmm(g_cfg.cf_lock, s_flap.cfg.fallback_lock_min);
     fmt_hhmm(g_cfg.cf_unlock, s_flap.cfg.fallback_unlock_min);
     flap_format_curfew_extra(&s_flap.cfg, g_cfg.cf_more, sizeof g_cfg.cf_more);
@@ -707,6 +711,11 @@ void bridge_on_hub_frame(const uint8_t *p, int n)
     if (n > 0 && n <= 127) post(MSG_HUB_FRAME, p, (size_t)n);
 }
 
+void bridge_on_number_used(uint16_t number)
+{
+    post(MSG_NUMBER_USED, &number, sizeof number);
+}
+
 void bridge_on_tx(bool acked)
 {
     post(acked ? MSG_TX_ACK : MSG_TX, NULL, 0);
@@ -719,11 +728,6 @@ void bridge_label_passage(uint32_t passage, flap_dir_t dir)
     memcpy(data, &passage, sizeof passage);
     data[sizeof passage] = (uint8_t)dir;
     post(MSG_PASSAGE_DIR, data, sizeof data);
-}
-
-void bridge_reset_calibration(void)
-{
-    post(MSG_CALIB_RESET, NULL, 0);
 }
 
 // MSG_ADD_PET: the chip number followed by the name.
@@ -819,9 +823,17 @@ void bridge_request_state(int type)
     post(MSG_REQUEST_STATE, &data, 1);
 }
 
-void bridge_clear_curfew_memory(void)
+void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4])
 {
-    post(MSG_CLEAR_CURFEW_MEMORY, NULL, 0);
+    uint8_t data[20];
+    for (int i = 0; i < 4; i++) {
+        data[i * 5 + 0] = entries[i].start_hour;
+        data[i * 5 + 1] = entries[i].start_min;
+        data[i * 5 + 2] = entries[i].end_hour;
+        data[i * 5 + 3] = entries[i].end_min;
+        data[i * 5 + 4] = entries[i].on;
+    }
+    post(MSG_RESOLVE_CURFEW_KEY, data, sizeof data);
 }
 
 void bridge_set_pet_access(int slot, int access)
@@ -997,6 +1009,12 @@ static void bridge_task(void *arg)
             case MSG_HUB_FRAME:
                 flap_hear_command(&s_flap, m.data, m.len, flap_now());
                 break;
+            case MSG_NUMBER_USED: {
+                uint16_t number;
+                memcpy(&number, m.data, sizeof number);
+                flap_record_number_used(&s_flap, number);
+                break;
+            }
             case MSG_SET_ACCESS:
                 if (hub_listening()) {
                     flap_refuse_access(&s_flap, m.data[0], m.data[1], "the hub is in listening mode");
@@ -1016,8 +1034,7 @@ static void bridge_task(void *arg)
                 flap_connected(&s_flap, now_ms());
                 break;
             case MSG_READ_CHIPS:
-                if (hub_listening()) flap_refuse_chips(&s_flap, "the hub is in listening mode");
-                else flap_read_chips(&s_flap, now_ms());
+                flap_read_chips(&s_flap, now_ms());
                 break;
             case MSG_SOLVE_FURTHER: {
                 capture_frame_t frames[CAPTURE_FRAMES];
@@ -1043,13 +1060,23 @@ static void bridge_task(void *arg)
                 }
                 break;
             case MSG_REQUEST_STATE:
-                if (hub_listening()) hub_arm_inject();
-                flap_request_state(&s_flap, m.data[0], now_ms());
+                // REC_CURFEW is "Read the curfew from the flap": tracked (flap_read_curfew) for
+                // its own status on the dashboard; any other type is the debug page's own probe
+                if (m.data[0] == REC_CURFEW) flap_read_curfew(&s_flap, now_ms());
+                else flap_request_state(&s_flap, m.data[0], now_ms());
                 break;
-            case MSG_CLEAR_CURFEW_MEMORY:
-                if (hub_listening()) flap_refuse_curfew_clear(&s_flap, "the hub is in listening mode");
-                else flap_clear_curfew_memory(&s_flap, now_ms());
+            case MSG_RESOLVE_CURFEW_KEY: {
+                rec_curfew_entry_t entries[4];
+                for (int i = 0; i < 4; i++) {
+                    entries[i].start_hour = m.data[i * 5 + 0];
+                    entries[i].start_min = m.data[i * 5 + 1];
+                    entries[i].end_hour = m.data[i * 5 + 2];
+                    entries[i].end_min = m.data[i * 5 + 3];
+                    entries[i].on = m.data[i * 5 + 4] != 0;
+                }
+                flap_resolve_curfew_key(&s_flap, entries, now_ms());
                 break;
+            }
             case MSG_SET_CURFEW:
                 if (hub_listening()) {
                     flap_refuse_lock(&s_flap, m.data[0] ? FLAP_LOCK_CURFEW : FLAP_LOCK_UNLOCKED,
@@ -1091,9 +1118,6 @@ static void bridge_task(void *arg)
                 rename_pet(m.data[0], name);
                 break;
             }
-            case MSG_CALIB_RESET:
-                flap_reset_calibration(&s_flap);
-                break;
             case MSG_SET_LOCATION:
                 if (!flap_set_pet_location(&s_flap, m.data[0], m.data[1], flap_now()))
                     ESP_LOGW(TAG, "location refused: unknown pet %d", m.data[0]);
@@ -1123,6 +1147,9 @@ static void bridge_task(void *arg)
             s_key_ready = !s_key_ready;
             push_all();
         }
+        // a coherent command key means a session worth capturing from: rearm on its own if the
+        // capture stopped (full) meanwhile, so nothing manual is needed while listening
+        if (hub_listening() && s_key_ready && !hub_capture_armed()) hub_capture_arm();
         int64_t us = esp_timer_get_time();
         bool time_ok = flap_now().valid;
         if ((time_ok && !had_time) || us - last_push >= REPUBLISH_US) {
@@ -1148,7 +1175,6 @@ void bridge_start(void)
     cfg.home_country = flap_country_number(g_cfg.country);
     if (!flap_parse_pets(g_cfg.pets, cfg.pets)) ESP_LOGW(TAG, "invalid pet list '%s'", g_cfg.pets);
     if (!flap_parse_chips(g_cfg.chips, &cfg)) ESP_LOGW(TAG, "invalid chip list '%s'", g_cfg.chips);
-    if (!flap_parse_ignored(g_cfg.ignored, &cfg)) ESP_LOGW(TAG, "invalid ignored chips '%s'", g_cfg.ignored);
     uint16_t minutes;
     cfg.fallback_lock_min = flap_parse_hhmm(g_cfg.cf_lock, &minutes) ? minutes : 18 * 60 + 30;
     cfg.fallback_unlock_min = flap_parse_hhmm(g_cfg.cf_unlock, &minutes) ? minutes : 6 * 60;
@@ -1162,6 +1188,7 @@ void bridge_start(void)
         .write_register = op_write_register,
         .revoke_key = op_revoke_key,
         .send_record = op_send_record,
+        .sync_key = op_sync_key,
         .log = op_log,
     };
     static flap_state_t saved;
