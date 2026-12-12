@@ -215,7 +215,7 @@ static void add_opt_string(cJSON *o, const char *key, const char *value)
 static void add_hhmm(cJSON *o, const char *key, unsigned minutes)
 {
     char text[6];
-    snprintf(text, sizeof text, "%02u:%02u", minutes / 60u % 24u, minutes % 60u);
+    flap_format_hhmm(minutes, text);
     cJSON_AddStringToObject(o, key, text);
 }
 
@@ -232,8 +232,9 @@ static void add_passages(cJSON *o, const flap_t *f)
 
 static void add_frame_hex(cJSON *o, const char *key, const uint8_t *bytes, size_t n)
 {
-    char text[2 * CAPTURE_FRAME_MAX + 1] = "";
-    for (size_t i = 0; i < n && i < CAPTURE_FRAME_MAX; i++) snprintf(text + 2 * i, 3, "%02x", bytes[i]);
+    char text[2 * CAPTURE_FRAME_MAX + 1];
+    if (n > CAPTURE_FRAME_MAX) n = CAPTURE_FRAME_MAX;
+    rec_to_hex(bytes, n, text);
     cJSON_AddStringToObject(o, key, text);
 }
 
@@ -327,7 +328,30 @@ static cJSON *status_json(const bridge_status_t *s)
         cJSON *so = cJSON_AddObjectToObject(o, "session");
         cJSON_AddStringToObject(so, "id", id);
         cJSON_AddBoolToObject(so, "verified", session->verified);
-        add_masked_hex(so, "key", session->k, FLAP_KEY_LEN, session->known);
+        // filled in further, past what the session's own passive learning reached, from
+        // whatever the command key or a deep key already know of the very same per-session
+        // keystream: byte 5 excluded, not part of it for a record (rec_key_t's own raw5)
+        uint8_t key_shown[FLAP_KEY_LEN];
+        uint32_t known_shown = session->known;
+        memcpy(key_shown, session->k, sizeof key_shown);
+        const rec_key_t *rkey = &f->st.records.key;
+        if (rkey->valid && rkey->hdr[0] == session->hdr[0] && rkey->hdr[1] == session->hdr[1]) {
+            for (size_t i = 4; i < REC_KEY_LEN && i < FLAP_KEY_LEN; i++) {
+                if (i != 5 && !(known_shown & (1u << i))) {
+                    key_shown[i] = rkey->k[i];
+                    known_shown |= (uint32_t)1u << i;
+                }
+            }
+        }
+        if (f->deep.key.valid && f->deep.key.hdr[0] == session->hdr[0] && f->deep.key.hdr[1] == session->hdr[1]) {
+            for (size_t i = 4; i < f->deep.key.reach && i < FLAP_KEY_LEN; i++) {
+                if (i != 5 && !(known_shown & (1u << i))) {
+                    key_shown[i] = f->deep.key.k[i];
+                    known_shown |= (uint32_t)1u << i;
+                }
+            }
+        }
+        add_masked_hex(so, "key", key_shown, FLAP_KEY_LEN, known_shown);
     } else {
         cJSON_AddNullToObject(o, "session");
     }
@@ -389,21 +413,22 @@ static cJSON *status_json(const bridge_status_t *s)
     if (f->curfew_read.got) {    // rec_read_curfew's result of the last state 0x12 answered
         cJSON *mem = cJSON_AddArrayToObject(o, "curfew_memory");
         for (int i = 0; i < 4; i++) {
-            const rec_curfew_entry_t *e = &f->curfew_read.entries[i];
+            rec_curfew_entry_t shown = f->curfew_read.entries[i];
+            rec_curfew_shift(&shown, bridge_utc_offset_min());    // UTC on the air, local here
+            const rec_curfew_entry_t *e = &shown;
             uint8_t reach = f->curfew_read.reach[i];
             cJSON *w = cJSON_CreateObject();
             cJSON_AddNumberToObject(w, "reach", reach);
             if (reach >= 2) {
-                // the hour here is only known to within a multiple of 8 (docs/PROTOCOL.md)
                 cJSON *start = cJSON_AddObjectToObject(w, "start");
-                cJSON_AddNumberToObject(start, "hour_mod8", e->start_hour);
+                cJSON_AddNumberToObject(start, "hour", e->start_hour);
                 cJSON_AddNumberToObject(start, "minute", e->start_min);
             } else {
                 cJSON_AddNullToObject(w, "start");
             }
             if (reach >= 6) {
                 cJSON *end = cJSON_AddObjectToObject(w, "end");
-                cJSON_AddNumberToObject(end, "hour_mod8", e->end_hour);
+                cJSON_AddNumberToObject(end, "hour", e->end_hour);
                 cJSON_AddNumberToObject(end, "minute", e->end_min);
             } else {
                 cJSON_AddNullToObject(w, "end");
@@ -417,6 +442,11 @@ static cJSON *status_json(const bridge_status_t *s)
     }
     add_opt_string(o, "curfew_read_status", f->curfew_read.status);
     add_opt_string(o, "curfew_resolve_status", f->curfew_resolve.status);
+    // whether writing window i now would use its real keystream, not a guess (flap.h)
+    cJSON *write = cJSON_AddObjectToObject(o, "curfew_write");
+    cJSON *verified = cJSON_AddArrayToObject(write, "verified");
+    for (int i = 0; i < 4; i++) cJSON_AddItemToArray(verified, cJSON_CreateBool(flap_curfew_entry_verified(f, i)));
+    add_opt_string(write, "status", f->curfew_write.status);
     if (f->st.battery.valid) {
         cJSON *battery = cJSON_AddObjectToObject(o, "battery");
         cJSON_AddNumberToObject(battery, "volts", flap_battery_volts(f));
@@ -615,6 +645,14 @@ static bool topic_prefix_ok(const char *s)
     return !strpbrk(s, "+#") && s[0] != '/' && (!s[0] || s[strlen(s) - 1] != '/');
 }
 
+static int hexval(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
 // 16 hex digits, optionally separated, in the order of the bytes on air.
 static bool parse_eui64(const char *s, uint8_t out[8])
 {
@@ -622,8 +660,8 @@ static bool parse_eui64(const char *s, uint8_t out[8])
     int digits = 0;
     for (; *s; s++) {
         if (*s == ':' || *s == '-' || *s == ' ') continue;
-        if (!isxdigit((unsigned char)*s) || digits == 16) return false;
-        int d = isdigit((unsigned char)*s) ? *s - '0' : tolower((unsigned char)*s) - 'a' + 10;
+        int d = hexval(*s);
+        if (d < 0 || digits == 16) return false;
         value[digits / 2] = (uint8_t)(value[digits / 2] << 4 | d);
         digits++;
     }
@@ -829,13 +867,16 @@ static esp_err_t location_post(httpd_req_t *r)
 // ---- commands to the flap (station mode only) ----
 
 // Form fields: lock = a lock mode; chips = "read"; curfew_memory = "read" to read the curfew a
-// flap using records keeps itself, or "resolve" to also extend the deep key from it and rsN/reN
+// flap using records keeps itself, "resolve" to also extend the deep key from it and rsN/reN
 // (HH:MM) and roN ("on" or absent) of window N, 0..3, the times and on/off state known some
-// other way to be the real ones; time = "set"; remove = a slot, to remove the chip of its pet
-// from the flap; pet = a slot, with access = an access name chosen in its list; or the curfew
-// form: its times lock_at and unlock_at, with curfew = "on" or "off" when that button was pressed.
-// The other curfew windows of the form, w1l, w1u, w2l, w2u, w3l and w3u (both empty = not used),
-// as the text of flap_set_curfew_extra. False if the form has none, or they are not times.
+// other way to be the real ones, or "write" to send wsN/weN/woN (same shape) into the flap's own
+// curfew memory (flap_write_curfew_memory); time = "set"; remove = a slot, to remove the chip of
+// its pet from the flap; pet = a slot, with access = an access name chosen in its list; or the
+// replay = hex, a capture's bytes sent to the flap untouched (debug); or the
+// curfew form: its times lock_at and unlock_at, with curfew = "on" or "off" when that button was
+// pressed. The other curfew windows of the form, w1l, w1u, w2l, w2u, w3l and w3u (both empty =
+// not used), as the text of flap_set_curfew_extra. False if the form has none, or they are not
+// times.
 static bool windows_of_form(const char *body, char *spec, size_t size, bool *too_long, bool *valid)
 {
     char first[8];
@@ -859,10 +900,45 @@ static bool windows_of_form(const char *body, char *spec, size_t size, bool *too
     return true;
 }
 
+// The four curfew entries of a form, named <sp>0.."s"/"e"/"o"i (times HH:MM, on "on" or
+// absent): used for both "resolve" (rsN/reN/roN) and "write" (wsN/weN/woN). False if a time is
+// not HH:MM.
+static bool curfew_entries_of_form(const char *body, char sp, rec_curfew_entry_t entries[4], bool *too_long)
+{
+    for (int i = 0; i < 4; i++) {
+        char name[4] = { sp, 0, (char)('0' + i), 0 }, s[8] = "", e[8] = "", on[4] = "";
+        uint16_t smin, emin;
+        name[1] = 's';
+        form_get(body, name, s, sizeof s, too_long);
+        name[1] = 'e';
+        form_get(body, name, e, sizeof e, too_long);
+        if (!flap_parse_hhmm(s, &smin) || !flap_parse_hhmm(e, &emin)) return false;
+        name[1] = 'o';
+        form_get(body, name, on, sizeof on, too_long);
+        entries[i] = (rec_curfew_entry_t){ .start_hour = (uint8_t)(smin / 60), .start_min = (uint8_t)(smin % 60),
+            .end_hour = (uint8_t)(emin / 60), .end_min = (uint8_t)(emin % 60), .on = on[0] != 0 };
+    }
+    return true;
+}
+
+// Decodes hex (even length) into out (up to cap bytes); false if malformed or too long.
+static bool decode_hex(const char *hex, uint8_t *out, size_t cap, size_t *n)
+{
+    size_t len = strlen(hex);
+    if (len == 0 || len % 2 || len / 2 > cap) return false;
+    for (size_t i = 0; i < len; i += 2) {
+        int hi = hexval(hex[i]), lo = hexval(hex[i + 1]);
+        if (hi < 0 || lo < 0) return false;
+        out[i / 2] = (uint8_t)((hi << 4) | lo);
+    }
+    *n = len / 2;
+    return true;
+}
+
 static esp_err_t command_post(httpd_req_t *r)
 {
     if (!authorized(r) || !same_origin(r)) return ESP_OK;
-    char body[160], value[16] = "", unlock_at[8] = "";
+    char body[160], value[16] = "", unlock_at[8] = "", hex[128] = "";
     bool too_long = false, ok = false;
     if (!read_form(r, body, sizeof body)) return message(r, "400 Bad Request", "Invalid request", "Unexpected form.", 0);
     if (form_get(body, "lock", value, sizeof value, &too_long)) {
@@ -872,29 +948,16 @@ static esp_err_t command_post(httpd_req_t *r)
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
     } else if (form_get(body, "curfew_memory", value, sizeof value, &too_long)) {
         if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
-        else if (!strcmp(value, "resolve")) {
-            rec_curfew_entry_t entries[4] = { 0 };
-            bool valid = true;
-            for (int i = 0; i < 4 && valid; i++) {
-                char name[4], s[8] = "", e[8] = "", on[4] = "";
-                uint16_t smin, emin;
-                snprintf(name, sizeof name, "rs%d", i);
-                form_get(body, name, s, sizeof s, &too_long);
-                snprintf(name, sizeof name, "re%d", i);
-                form_get(body, name, e, sizeof e, &too_long);
-                valid = flap_parse_hhmm(s, &smin) && flap_parse_hhmm(e, &emin);
-                if (!valid) break;
-                snprintf(name, sizeof name, "ro%d", i);
-                form_get(body, name, on, sizeof on, &too_long);
-                entries[i] = (rec_curfew_entry_t){ .start_hour = (uint8_t)(smin / 60),
-                    .start_min = (uint8_t)(smin % 60), .end_hour = (uint8_t)(emin / 60),
-                    .end_min = (uint8_t)(emin % 60), .on = on[0] != 0 };
-            }
+        else if (!strcmp(value, "resolve") || !strcmp(value, "write") || !strcmp(value, "chain")) {
+            rec_curfew_entry_t entries[4];
+            bool valid = curfew_entries_of_form(body, value[0] == 'r' ? 'r' : 'w', entries, &too_long);
             if (!valid || too_long) {
                 return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
             }
             ok = true;
-            bridge_resolve_curfew_key(entries);
+            if (value[0] == 'r') bridge_resolve_curfew_key(entries);
+            else if (value[0] == 'c') bridge_write_curfew_chain(entries);
+            else bridge_write_curfew_memory(entries);
         }
     } else if (form_get(body, "time", value, sizeof value, &too_long)) {
         char offset_text[8] = "";
@@ -906,6 +969,11 @@ static esp_err_t command_post(httpd_req_t *r)
         char *end;
         long type = strtol(value, &end, 16);
         if ((ok = !too_long && *end == 0 && value[0] && type > 0 && type <= 0xff)) bridge_request_state((int)type);
+    } else if (form_get(body, "replay", hex, sizeof hex, &too_long)) {
+        // a test, with no button: a capture's hex, sent to the flap verbatim, untouched by record.h
+        uint8_t frame[64];
+        size_t n = 0;
+        if ((ok = !too_long && decode_hex(hex, frame, sizeof frame, &n))) bridge_replay_frame(frame, n);
     } else if (form_get(body, "remove", value, sizeof value, &too_long)) {
         long slot = strtol(value, NULL, 10);
         if ((ok = !too_long && slot >= 1 && slot <= FLAP_MAX_PETS)) bridge_remove_chip((int)slot);

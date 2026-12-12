@@ -66,7 +66,8 @@ static listen_peer_t *find(listen_t *l, const uint8_t *address)
 
 static unsigned role_of(const listen_t *l, const uint8_t *address)
 {
-    return find((listen_t *)l, address) ? find((listen_t *)l, address)->role : LISTEN_ROLE_UNKNOWN;
+    const listen_peer_t *p = find((listen_t *)l, address);
+    return p ? p->role : LISTEN_ROLE_UNKNOWN;
 }
 
 static listen_from_t sender(const listen_t *l, const mac_t *m)

@@ -127,6 +127,11 @@ void rec_hear_report(rec_learn_t *l, const uint8_t *b, size_t n, int64_t utc);
 // then stored in key: it takes a setting command, the report of the flap answering it and
 // the acknowledgement of that report.
 bool rec_hear_command(rec_learn_t *l, const uint8_t *b, size_t n, int64_t utc, rec_key_t *key);
+// A key for decoding only, from a setting of the flap itself and the report answering it, without
+// the acknowledgement (the other hub often opens a new session before sending it). Only bytes
+// 4, 6..8 and 14..24 are right; 9..13 and the number stay zero, so it must never be kept or used
+// to build a command.
+bool rec_partial_key(const rec_learn_t *l, rec_key_t *key);
 
 // Solves the keystream of a command reaching further than a plain setting (a curfew, say), from
 // the command itself, the report of the flap answering it, and the hub's acknowledgement of
@@ -141,6 +146,10 @@ bool rec_solve_further(const uint8_t *s, size_t sn, int64_t s_at, const uint8_t 
 
 // The setting of a command to the flap. False for any other frame or another session.
 bool rec_read_command(const rec_key_t *key, const uint8_t *b, size_t n, rec_setting_t *out);
+// The number of a curfew write command to the flap, the only part of it rec_read_command
+// cannot read (wrong length): so key->number, which only follows a setting command there,
+// does not fall behind every time the flap's own hub writes a curfew instead of one.
+bool rec_peek_curfew_number(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t *number);
 // The setting a report of the flap starts with. False for any other frame or another session.
 bool rec_read_report(const rec_key_t *key, const uint8_t *b, size_t n, rec_setting_t *out);
 // What a report says as far as the key reaches it: "N bytes, record of M, type XX: " then its
@@ -202,26 +211,31 @@ bool rec_read_battery(const rec_key_t *key, const uint8_t *b, size_t n, uint16_t
 // is not known, and the time of the record is that of the hub, in UTC.
 void rec_build_time(const rec_key_t *key, uint16_t number, int64_t utc, uint8_t out[REC_TIME_LEN]);
 
-// One of the four windows of a curfew, as rec_build_curfew places them: see its own comment for
-// what end_hour and start_hour actually get written.
+// One of the four windows of a curfew, as rec_build_curfew places them.
 typedef struct {
-    uint8_t start_hour, start_min;    // 0..23, 0..59
+    uint8_t start_hour, start_min;    // UTC, 0..23, 0..59
     uint8_t end_hour, end_min;
     bool on;                          // the window locks the flap (3) or is unused (6)
 } rec_curfew_entry_t;
+// The times of a curfew entry are UTC on the air and in everything of this file; this moves an
+// entry by offset_min minutes (the zone's offset to show it, its opposite to send a typed one).
+void rec_curfew_shift(rec_curfew_entry_t *e, int offset_min);
 
 // A full curfew write, placing the hour and the minute of every window's start and end exactly
-// as docs/PROTOCOL.md's "How a full curfew command is built" gives them -- except the hour,
-// which that method only ever read to within a multiple of 8 (the constant K of its complement
-// K - hour was never read: it needs bytes past the command key). Written here assuming K = 8, so
-// start_hour and end_hour only reach the flap mod 8: hour 3 and hour 11 are sent identically.
-// Bytes +2, +3, +6 and +7 of a window, and 14..21 of the header, are never seen to move in any
-// pair of commands captured and are set to zero here, not read from a real command.
-// This still does not reliably set a curfew on the flap: the checksum here is correct for the
-// plain bytes above, not for what the flap decodes them as with its own keystream past byte 24,
-// which this hub does not have.
-void rec_build_curfew(const rec_key_t *key, uint16_t number, int64_t utc,
+// as docs/PROTOCOL.md's "How a full curfew command is built" gives them: the hour is the UTC
+// hour on 5 bits. The constants the official hub writes in window 0 (+2) and byte 20 are set;
+// the other bytes never seen to move (+2 of windows 1-3, +3, +6, +7, bytes 14..19 and 21) are
+// zero, not read from a real command.
+// Byte 24 and below use key, the command key, same as any setting. Past it, deep (NULL if none
+// solved yet) is used wherever it reaches, directly or through its entries (rec_solve_further,
+// rec_jump_curfew_key, rec_extend_curfew_key, of this same session: checked against key->hdr);
+// where deep does not reach either, the byte is zero, a guess like any other past byte 24 --
+// see rec_curfew_entry_verified for which of the four windows that still leaves unconfirmed.
+void rec_build_curfew(const rec_key_t *key, const rec_deep_key_t *deep, uint16_t number, int64_t utc,
                        const rec_curfew_entry_t entries[4], uint8_t out[REC_CURFEW_LEN]);
+// Whether entry n (0..3) would be written with its real start, end and on/off byte (rather
+// than a zero guess for one of them) by rec_build_curfew's current reach of key and deep.
+bool rec_curfew_entry_verified(const rec_key_t *key, const rec_deep_key_t *deep, int n);
 
 // The curfew record of a report of the session (the answer to a state request of type
 // REC_CURFEW, 0x12), found by walking the report's records from byte 6 (each a length then a
@@ -263,10 +277,25 @@ int rec_extend_curfew_key(rec_deep_key_t *key, const uint8_t *b, size_t n,
 // table), or 0 if no curfew record is found within command_key's own reach, or the report falls
 // short of where the entries would be.
 int rec_jump_curfew_key(rec_deep_key_t *key, const rec_key_t *command_key, const uint8_t *b, size_t n,
-                        const rec_curfew_entry_t entries[4]);
+                        const rec_curfew_entry_t entries[4], int64_t utc);
+
+// Recovers a curfew write command's own entries and checksum (bytes 22..58, always there:
+// rec_build_curfew's own layout) straight from one actually captured, with entries known some
+// other way to be what it was sent with. No report is involved, so this reaches bytes
+// rec_jump_curfew_key never can: a report's own curfew record never starts before byte 35
+// (find_curfew_entries_at), always past entry 0 and the start of entry 1, and never carries a
+// checksum of its own at all. Jumps straight to entries_at 22 the same way rec_jump_curfew_key
+// does to wherever a report's own entries start, and for the same reason never gives it up for a
+// later (worse) entries_at once this one is known. Returns how many bytes of the entries and
+// checksum this newly solved, -1 if one already known disagreed (the wrong table), or 0 if b is
+// not that command for command_key's session.
+int rec_learn_curfew_write(rec_deep_key_t *key, const rec_key_t *command_key, const uint8_t *b, size_t n,
+                           const rec_curfew_entry_t entries[4]);
 
 // The time as the flap writes it: little endian year-2000:6, month:4, day:5, hour:5,
 // minute:6, second:6, in UTC.
 void rec_pack_time(int64_t utc, uint8_t out[4]);
 // The reverse: seconds since 1970 of a time packed that way, 0 if the bytes are no date.
 int64_t rec_unpack_time(const uint8_t in[4]);
+// b (n bytes) as lowercase hex into out, 2*n+1 bytes including the NUL.
+void rec_to_hex(const uint8_t *b, size_t n, char *out);

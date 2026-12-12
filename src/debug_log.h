@@ -4,7 +4,7 @@
 #include <stdint.h>
 #include <time.h>
 
-#define DEBUG_LOG_LINES 60
+#define DEBUG_LOG_LINES 30
 #define DEBUG_LOG_TEXT  280    // a tag and the longest frame (127 bytes) in hex
 
 typedef struct {

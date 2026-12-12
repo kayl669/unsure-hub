@@ -17,6 +17,7 @@
 #include "freertos/task.h"
 #include "freertos/queue.h"
 #include "esp_log.h"
+#include "esp_rom_sys.h"    // esp_rom_printf: locks none of newlib's, safe from any context
 #include "esp_wifi.h"
 #include "esp_event.h"
 #include "esp_netif.h"
@@ -114,13 +115,15 @@ static bool sess_valid = false;
 // Outbound command queue (delivered on the flap's next 0x08 check-in after 0x09 stay-awake)
 static uint8_t cmd_buf[64];
 static int cmd_len = 0;
+static uint8_t cmd_listen_seq;    // the sequence byte of this hub's last try while listening
 static int cmd_retries = 0;
 static bool cmd_waiting_ack = false;
 // a command of record.h: sent as the reply to the check-in itself, as an official hub does
 static bool cmd_direct = false;
 // reading the flap: gives way to any other command, and its progress is not reported
 static bool cmd_background = false;
-// cannot change anything the flap keeps: let through even while listening, once
+// let through even while listening, riding the flap's own check-in (a state request, or now
+// also a curfew write): once sent this way, nothing tells the official hub what number it used
 static bool cmd_readonly = false;
 // listening: a read-only command was just sent riding the flap's own check-in (see listen_frame),
 // so its ack and then its data frame are expected next -- answered the same way hub_handle
@@ -258,8 +261,8 @@ void hub_set_listen_filter(const uint8_t addr[8])
     if (addr) memcpy(listen_filter, addr, 8);
     taskEXIT_CRITICAL(&heard_mux);
     if (addr) {
-        char t[24];
-        snprintf(t, sizeof t, "%02x%02x%02x%02x%02x%02x%02x%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]);
+        char t[17];
+        rec_to_hex(addr, 8, t);
         hub_log_str("listen ", t);
     }
 }
@@ -280,8 +283,8 @@ void hub_set_address(const uint8_t addr[8])
     memcpy(g_cfg.hub_mac, addr, 8);
     if (r154_started) esp_ieee802154_set_extended_address(hub_mac);
     cfg_save();
-    char t[24];
-    snprintf(t, sizeof t, "%02x%02x%02x%02x%02x%02x%02x%02x", addr[0], addr[1], addr[2], addr[3], addr[4], addr[5], addr[6], addr[7]);
+    char t[17];
+    rec_to_hex(addr, 8, t);
     hub_log_str("address ", t);
 }
 
@@ -386,9 +389,10 @@ static void wifi_start(void)
 
 static void hub_log(const char *ev, const uint8_t *p, int n)
 {
-    char hex[DEBUG_LOG_TEXT] = "";
-    for (int i = 0, k = 0; i < n && k < (int)sizeof hex - 2; i++) k += snprintf(hex + k, sizeof hex - k, "%02x", p[i]);
-    debug_log_add(ev, hex);
+    char hex[DEBUG_LOG_TEXT];
+    if (n > (int)(sizeof hex - 1) / 2) n = (int)(sizeof hex - 1) / 2;
+    rec_to_hex(p, (size_t)n, hex);
+    hub_log_str(ev, hex);
 }
 
 // Feeds a capture armed on the listening page (capture.h) from this hub's own commands too, not
@@ -403,6 +407,7 @@ static void capture_note(const char *tag, const uint8_t *b, size_t n)
 
 void hub_log_str(const char *ev, const char *t)
 {
+    esp_rom_printf("%s%s\n", ev, t);
     debug_log_add(ev, t);
 }
 
@@ -498,7 +503,7 @@ bool hub_queue_record(const uint8_t *frame, size_t n, bool background, bool read
     if (free) {
         memcpy(cmd_buf, frame, n);
         cmd_len = (int)n;
-        cmd_retries = 3;
+        cmd_retries = readonly ? 6 : 3;   // listening: the other hub often wins the check-in
         cmd_waiting_ack = false;
         cmd_direct = true;
         cmd_background = background;
@@ -708,15 +713,19 @@ static void listen_frame(const rxf_t *r)
     // the flap's own reports carry the session unmodified: losing it (a new one, or the first
     // seen since listening started) means whatever the capture already holds is of a session
     // now gone, so it is armed again right away instead of waiting for the next manual arm
-    if (f.report && f.len >= 4 &&
-        (!capture_session_valid || f.payload[2] != capture_session[0] || f.payload[3] != capture_session[1])) {
+    bool new_session = f.report && f.len >= 4 &&
+                       (!capture_session_valid || f.payload[2] != capture_session[0] || f.payload[3] != capture_session[1]);
+    if (new_session) {
         capture_session_valid = true;
         capture_session[0] = f.payload[2];
         capture_session[1] = f.payload[3];
-        capture_arm(&capture);
+        // a command opening the session comes before its first report: keep it (capture_add
+        // drops frames of another session by itself)
+        if (!capture.armed) capture_arm(&capture);
     }
     capture_add(&capture, f.tag, f.payload, f.len, (int64_t)time(NULL));
     taskEXIT_CRITICAL(&heard_mux);
+    if (new_session) bridge_on_session_open(f.payload, (int)f.len);
     // its commands teach how to send them: see record.h
     if (!strcmp(f.tag, "txcmd ")) {
         bridge_on_hub_frame(f.payload, (int)f.len);
@@ -746,7 +755,13 @@ static void listen_frame(const rxf_t *r)
     // and so never follows with the data frame that command actually asked for
     if (cmd_listen_waiting_ack && f.from == LISTEN_FLAP && f.payload[0] == 0x02 && f.len > 2) {
         cmd_listen_waiting_ack = false;
-        if (esp_timer_get_time() < cmd_listen_deadline_us) {
+        if (f.payload[2] != cmd_listen_seq) {
+            // it names the other hub's frame, sent in the same check-in: ours did not get through
+            hub_log("otherack ", f.payload, (int)f.len);
+        } else if (esp_timer_get_time() < cmd_listen_deadline_us) {
+            taskENTER_CRITICAL(&cmd_mux);
+            cmd_retries = 0;    // it got through: no more tries
+            taskEXIT_CRITICAL(&cmd_mux);
             cmd_listen_waiting_data = true;
             cmd_listen_deadline_us = esp_timer_get_time() + LISTEN_READ_DEADLINE_US;
             uint8_t out[4] = { 0x0a, hub_txseq++, dev_ctr, 0 };
@@ -794,6 +809,7 @@ static void listen_frame(const rxf_t *r)
         taskEXIT_CRITICAL(&cmd_mux);
         if (txlen > 0) {
             txpkt[1] = hub_txseq++;
+            cmd_listen_seq = txpkt[1];
             hub_seq = (uint8_t)(hub_dsn_seen + 1);
             hub_tx(1, true, f.src, txpkt, txlen, true);
             hub_log("txcmd ", txpkt, txlen);
@@ -867,6 +883,7 @@ static void wd_task(void *a)
 
 void app_main(void)
 {
+    esp_log_level_set("wifi", ESP_LOG_WARN);    // its own traffic drowns ours on the serial console
     if (fail5_magic != 0xA5 || esp_reset_reason() != ESP_RST_SW) {
         fail5 = 0;
         fail5_magic = 0xA5;

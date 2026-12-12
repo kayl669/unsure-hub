@@ -21,6 +21,11 @@ void bridge_start(void);
 void bridge_on_frame(const uint8_t *p, int n);
 // A command another hub sends to the flap, heard in listening mode (flap_hear_command).
 void bridge_on_hub_frame(const uint8_t *p, int n);
+// A report (p, n bytes) heard as the first of a session not seen before (flap_note_session_open).
+void bridge_on_session_open(const uint8_t *p, int n);
+// Debug: queues frame (n bytes) verbatim as the next record sent to the flap, bypassing record.h
+// entirely -- replaying a capture to see how the flap reacts, not a command built fresh.
+void bridge_replay_frame(const uint8_t *frame, size_t n);
 // Tells flap.c (flap_record_number_used) the record number listen_frame actually re-stamped and sent.
 void bridge_on_number_used(uint16_t number);
 void bridge_on_tx(bool acked);
@@ -55,7 +60,13 @@ void bridge_set_time(int offset_min);
 void bridge_request_state(int type);
 // Reads the flap's curfew memory and extends the deep key from entries, the times and on/off
 // state known some other way to be the real ones (flap_resolve_curfew_key).
+// The offset of the hub's local time to UTC now, in minutes.
+int bridge_utc_offset_min(void);
 void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4]);
+// Writes a curfew into a flap using records (flap_write_curfew_memory).
+void bridge_write_curfew_memory(const rec_curfew_entry_t entries[4]);
+// Writes it in the first session whose key covers all four windows (flap_write_curfew_chained).
+void bridge_write_curfew_chain(const rec_curfew_entry_t entries[4]);
 // Reads the chips of the memory of the flap now (flap_read_chips).
 void bridge_read_chips(void);
 // Tries to solve the key of a command reaching further than a setting, from the frames frozen

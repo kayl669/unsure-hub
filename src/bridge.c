@@ -31,7 +31,8 @@ typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_R
                MSG_PASSAGE_DIR, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
                MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_EXTRA, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
-               MSG_SOLVE_FURTHER, MSG_RESOLVE_CURFEW_KEY, MSG_NUMBER_USED } msg_type_t;
+               MSG_SOLVE_FURTHER, MSG_RESOLVE_CURFEW_KEY, MSG_WRITE_CURFEW_MEMORY, MSG_NUMBER_USED,
+               MSG_SESSION_OPEN, MSG_REPLAY_FRAME, MSG_WRITE_CURFEW_CHAIN } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -117,22 +118,18 @@ static void add_opt_str(cJSON *o, const char *key, const char *value)
     else cJSON_AddNullToObject(o, key);
 }
 
-static void fmt_hhmm(char out[6], uint16_t minutes)
-{
-    snprintf(out, 6, "%02u:%02u", (minutes / 60) % 24u, minutes % 60u);
-}
-
 static cJSON *curfew_schedule_json(void)
 {
     if (!s_flap.st.curfew.valid) return cJSON_CreateNull();
     uint8_t code = s_flap.st.curfew.state_code;
     char num[4], lo[6], hi[6];
     snprintf(num, sizeof num, "%u", code);
-    fmt_hhmm(lo, s_flap.st.curfew.lock_min);
-    fmt_hhmm(hi, s_flap.st.curfew.unlock_min);
+    flap_format_hhmm(s_flap.st.curfew.lock_min, lo);
+    flap_format_hhmm(s_flap.st.curfew.unlock_min, hi);
     cJSON *o = cJSON_CreateObject();
     cJSON_AddNumberToObject(o, "state_code", code);
-    cJSON_AddStringToObject(o, "state", code == 1 ? "off" : code == 2 ? "on" : code == 3 ? "paused" : num);
+    const char *state = flap_curfew_state_name(code);
+    cJSON_AddStringToObject(o, "state", state ? state : num);
     cJSON_AddStringToObject(o, "lock_time", lo);
     cJSON_AddStringToObject(o, "unlock_time", hi);
     return o;
@@ -205,7 +202,7 @@ static void push_last_event(void)
 cJSON *bridge_passage_json(const flap_t *f, const flap_passage_t *p)
 {
     char chip[2 * FLAP_CHIP_LEN + 1], code[5];
-    for (int i = 0; i < FLAP_CHIP_LEN; i++) snprintf(chip + 2 * i, 3, "%02x", p->chip[i]);
+    rec_to_hex(p->chip, FLAP_CHIP_LEN, chip);
     snprintf(code, sizeof code, "%02x%02x", p->code[0], p->code[1]);
     int slot = flap_passage_slot(f, p), dir = flap_passage_dir(f, p);
     char name[FLAP_NAME_LEN] = "";
@@ -278,8 +275,8 @@ static void push_curfew(void)
     uint16_t lo_min, hi_min;
     flap_curfew_window(&s_flap, &lo_min, &hi_min);
     char lo[6], hi[6];
-    fmt_hhmm(lo, lo_min);
-    fmt_hhmm(hi, hi_min);
+    flap_format_hhmm(lo_min, lo);
+    flap_format_hhmm(hi_min, hi);
     bool locked = flap_in_curfew(&s_flap, now);
     // a flap using records has no curfew unless the hub applies it
     bool none = s_flap.st.records.key.valid && !s_flap.st.hub_curfew;
@@ -622,7 +619,6 @@ static void op_sync_key(void *ctx, const uint8_t k[REC_KEY_LEN], uint16_t number
 
 static void op_log(void *ctx, const char *msg)
 {
-    ESP_LOGI(TAG, "%s", msg);
     hub_log_str("bridge ", msg);
     char topic[TOPIC_LEN];
     snprintf(topic, sizeof topic, "%s/debug", g_cfg.mqtt_prefix);
@@ -654,8 +650,8 @@ static void save_settings(void)
     s_flap.cfg_dirty = false;
     flap_format_pets(&s_flap.cfg, g_cfg.pets, sizeof g_cfg.pets);
     flap_format_chips(&s_flap.cfg, g_cfg.chips, sizeof g_cfg.chips);
-    fmt_hhmm(g_cfg.cf_lock, s_flap.cfg.fallback_lock_min);
-    fmt_hhmm(g_cfg.cf_unlock, s_flap.cfg.fallback_unlock_min);
+    flap_format_hhmm(s_flap.cfg.fallback_lock_min, g_cfg.cf_lock);
+    flap_format_hhmm(s_flap.cfg.fallback_unlock_min, g_cfg.cf_unlock);
     flap_format_curfew_extra(&s_flap.cfg, g_cfg.cf_more, sizeof g_cfg.cf_more);
     cfg_save();
 }
@@ -709,6 +705,16 @@ void bridge_on_frame(const uint8_t *p, int n)
 void bridge_on_hub_frame(const uint8_t *p, int n)
 {
     if (n > 0 && n <= 127) post(MSG_HUB_FRAME, p, (size_t)n);
+}
+
+void bridge_on_session_open(const uint8_t *p, int n)
+{
+    if (n > 0 && n <= 127) post(MSG_SESSION_OPEN, p, (size_t)n);
+}
+
+void bridge_replay_frame(const uint8_t *frame, size_t n)
+{
+    if (n > 0 && n <= 127) post(MSG_REPLAY_FRAME, frame, n);
 }
 
 void bridge_on_number_used(uint16_t number)
@@ -823,17 +829,60 @@ void bridge_request_state(int type)
     post(MSG_REQUEST_STATE, &data, 1);
 }
 
+int bridge_utc_offset_min(void)
+{
+    time_t now = time(NULL);
+    struct tm g;
+    gmtime_r(&now, &g);
+    g.tm_isdst = -1;
+    return (int)((now - mktime(&g)) / 60);
+}
+
+// The entries typed in local time, sent in UTC.
+static void encode_curfew_entries(uint8_t data[20], const rec_curfew_entry_t entries[4])
+{
+    int offset = bridge_utc_offset_min();
+    for (int i = 0; i < 4; i++) {
+        rec_curfew_entry_t e = entries[i];
+        rec_curfew_shift(&e, -offset);
+        data[i * 5 + 0] = e.start_hour;
+        data[i * 5 + 1] = e.start_min;
+        data[i * 5 + 2] = e.end_hour;
+        data[i * 5 + 3] = e.end_min;
+        data[i * 5 + 4] = e.on;
+    }
+}
+
+static void decode_curfew_entries(rec_curfew_entry_t entries[4], const uint8_t data[20])
+{
+    for (int i = 0; i < 4; i++) {
+        entries[i].start_hour = data[i * 5 + 0];
+        entries[i].start_min = data[i * 5 + 1];
+        entries[i].end_hour = data[i * 5 + 2];
+        entries[i].end_min = data[i * 5 + 3];
+        entries[i].on = data[i * 5 + 4] != 0;
+    }
+}
+
 void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4])
 {
     uint8_t data[20];
-    for (int i = 0; i < 4; i++) {
-        data[i * 5 + 0] = entries[i].start_hour;
-        data[i * 5 + 1] = entries[i].start_min;
-        data[i * 5 + 2] = entries[i].end_hour;
-        data[i * 5 + 3] = entries[i].end_min;
-        data[i * 5 + 4] = entries[i].on;
-    }
+    encode_curfew_entries(data, entries);
     post(MSG_RESOLVE_CURFEW_KEY, data, sizeof data);
+}
+
+void bridge_write_curfew_memory(const rec_curfew_entry_t entries[4])
+{
+    uint8_t data[20];
+    encode_curfew_entries(data, entries);
+    post(MSG_WRITE_CURFEW_MEMORY, data, sizeof data);
+}
+
+void bridge_write_curfew_chain(const rec_curfew_entry_t entries[4])
+{
+    uint8_t data[20];
+    encode_curfew_entries(data, entries);
+    post(MSG_WRITE_CURFEW_CHAIN, data, sizeof data);
 }
 
 void bridge_set_pet_access(int slot, int access)
@@ -1009,6 +1058,12 @@ static void bridge_task(void *arg)
             case MSG_HUB_FRAME:
                 flap_hear_command(&s_flap, m.data, m.len, flap_now());
                 break;
+            case MSG_SESSION_OPEN:
+                flap_note_session_open(&s_flap, m.data, m.len);
+                break;
+            case MSG_REPLAY_FRAME:
+                flap_replay_frame(&s_flap, m.data, m.len);
+                break;
             case MSG_NUMBER_USED: {
                 uint16_t number;
                 memcpy(&number, m.data, sizeof number);
@@ -1067,14 +1122,25 @@ static void bridge_task(void *arg)
                 break;
             case MSG_RESOLVE_CURFEW_KEY: {
                 rec_curfew_entry_t entries[4];
-                for (int i = 0; i < 4; i++) {
-                    entries[i].start_hour = m.data[i * 5 + 0];
-                    entries[i].start_min = m.data[i * 5 + 1];
-                    entries[i].end_hour = m.data[i * 5 + 2];
-                    entries[i].end_min = m.data[i * 5 + 3];
-                    entries[i].on = m.data[i * 5 + 4] != 0;
-                }
+                decode_curfew_entries(entries, m.data);
                 flap_resolve_curfew_key(&s_flap, entries, now_ms());
+                break;
+            }
+            case MSG_WRITE_CURFEW_MEMORY: {
+                rec_curfew_entry_t entries[4];
+                decode_curfew_entries(entries, m.data);
+                // the longest command of the hub, worth a fresh capture window of its own:
+                // ordinary traffic (an online check-in's short txcmd/data pair) fills the
+                // 16 slots fast otherwise, with little chance of still holding this one by
+                // the time its own answering report and our ack of it come around
+                hub_capture_arm();
+                flap_write_curfew_memory(&s_flap, entries, now_ms());
+                break;
+            }
+            case MSG_WRITE_CURFEW_CHAIN: {
+                rec_curfew_entry_t entries[4];
+                decode_curfew_entries(entries, m.data);
+                flap_write_curfew_chained(&s_flap, entries, now_ms());
                 break;
             }
             case MSG_SET_CURFEW:
@@ -1141,17 +1207,20 @@ static void bridge_task(void *arg)
             }
             }
         }
-        flap_tick(&s_flap, flap_now(), now_ms());
+        flap_time_t t = flap_now();
+        flap_tick(&s_flap, t, now_ms());
         // the access lists of the pets follow the key of the session
         if (flap_command_key_ready(&s_flap) != s_key_ready) {
             s_key_ready = !s_key_ready;
             push_all();
         }
         // a coherent command key means a session worth capturing from: rearm on its own if the
-        // capture stopped (full) meanwhile, so nothing manual is needed while listening
-        if (hub_listening() && s_key_ready && !hub_capture_armed()) hub_capture_arm();
+        // capture stopped (full) meanwhile, so nothing manual is needed -- whether listening or
+        // actively driving the flap ourselves, a command we send and the report that follows
+        // teach rec_solve_further the same way a passively overheard one would (flap_solve_further)
+        if (s_key_ready && !hub_capture_armed()) hub_capture_arm();
         int64_t us = esp_timer_get_time();
-        bool time_ok = flap_now().valid;
+        bool time_ok = t.valid;
         if ((time_ok && !had_time) || us - last_push >= REPUBLISH_US) {
             last_push = us;
             had_time = time_ok;

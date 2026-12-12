@@ -104,69 +104,129 @@ function showPets(s) {
     else list.textContent = 'No pet yet: they show up once the flap tells about them';
 }
 
-let shownTimes;    // the curfew times last put in their fields
+let shownTimes;     // the curfew times (register flap) last put in their fields
+let shownMemory;    // the curfew memory (records flap) last put in its fields, see showCurfewMemory
+let curfewMemoryReadOnce = false;    // one read fetched without being asked, see showCurfewMemory
+let curfewMemoryUnknown = [0, 1, 2, 3];    // windows never fully read, as of the last status
 
-// The curfew and its windows: the first one, and three more for a flap using records.
+// The curfew of a flap keeping its own, in registers: one window, written as soon as saved.
+// A flap using records has its own card, showCurfewMemory: see showControls.
 function showCurfew(s, ready) {
+    document.getElementById('curfew-controls').hidden = !!s.command_key;
+    if (s.command_key) return;
     const {enabled, lock_at, unlock_at, flap} = s.curfew;
-    const windows = [{lock_at, unlock_at}, ...(s.curfew.more || [])];
     // a window with the same time twice is never in: shown as empty
-    const shown = windows.map(w => w && w.lock_at !== w.unlock_at ? w : null);
+    const w = lock_at !== unlock_at ? {lock_at, unlock_at} : null;
     const form = document.getElementById('curfew-controls');
     // only on a change, so that times not yet saved are kept
-    if (shownTimes !== JSON.stringify(shown)) {
-        shownTimes = JSON.stringify(shown);
-        const names = [['lock_at', 'unlock_at'], ['w1l', 'w1u'], ['w2l', 'w2u'], ['w3l', 'w3u']];
-        shown.forEach((w, i) => {
-            form.elements[names[i][0]].value = w ? w.lock_at : '';
-            form.elements[names[i][1]].value = w ? w.unlock_at : '';
-        });
+    if (shownTimes !== JSON.stringify(w)) {
+        shownTimes = JSON.stringify(w);
+        form.elements.lock_at.value = w ? w.lock_at : '';
+        form.elements.unlock_at.value = w ? w.unlock_at : '';
     }
-    // the hub applies the windows of a flap using records, while the curfew is on: the table is
-    // then only shown in that mode. Hidden, its fields are not sent. Another flap has one window,
-    // which it needs.
-    const hideTable = !!s.command_key && !enabled;
-    document.getElementById('curfew-times').hidden = hideTable;
-    document.getElementById('curfew-save').hidden = hideTable;
-    document.querySelectorAll('#curfew-table input').forEach(input => { input.disabled = hideTable; });
-    document.querySelectorAll('#curfew-table tr.more').forEach(row => { row.hidden = !s.command_key; });
-    form.elements.lock_at.required = form.elements.unlock_at.required = !s.command_key;
-    form.querySelector('tr .clear').hidden = !s.command_key;
     const button = document.getElementById('curfew-button');
     button.disabled = !ready && !enabled;
     button.value = enabled ? 'off' : 'on';
     button.textContent = enabled ? 'Disable curfew and unlock' : 'Enable curfew';
     button.classList.toggle('active', enabled);
     setText('curfew-state', enabled ? 'on' : 'off');
-    const used = shown.filter(Boolean).length;
-    setText('curfew-summary', s.command_key
-        ? `· ${enabled ? 'on' : 'off'}, ${used} window${used === 1 ? '' : 's'}`
-        : `· ${enabled ? 'on' : 'off'}`);
-    // a flap using records is kept in by the hub; another one keeps its own curfew
-    setText('curfew-note', s.command_key
-        ? (enabled
-            ? 'The hub keeps the flap in during these windows and unlocks it otherwise. An empty window is not used.'
-            : `Enable the curfew to see and set its windows (${used} in use): the hub then keeps the flap in during them and unlocks it otherwise.`)
-        : `The flap keeps its own curfew: saving writes these times into it${
-            flap ? ` (it has ${flap.lock_at} to ${flap.unlock_at})` : ''}.`);
+    setText('curfew-summary', `· ${enabled ? 'on' : 'off'}`);
+    setText('curfew-note', `The flap keeps its own curfew: saving writes these times into it${
+        flap ? ` (it has ${flap.lock_at} to ${flap.unlock_at})` : ''}.`);
     document.getElementById('curfew-note').hidden = false;
 }
 
-// What rec_read_curfew made of the flap's own curfew memory, last time it was asked for and
-// decoded that far: usually nothing, since even the command key stops short of its entries.
+// The curfew of a flap using records, read and written directly in its own memory
+// (rec_read_curfew, rec_build_curfew): the table is both the display of the last reading and
+// the form of what to write. verified[i] (curfew_write.verified) is whether window i would be
+// written with the flap's real keystream rather than a guess past byte 24 -- see
+// rec_curfew_entry_verified: a guessed window may be rejected, or applied with a wrong real
+// time, by the flap.
 function showCurfewMemory(s) {
-    const box = document.getElementById('curfew-read-result');
-    if (!s.curfew_memory) { box.replaceChildren(); box.hidden = true; return; }
-    const hhmm = t => t ? `${t.hour_mod8}:${String(t.minute).padStart(2, '0')} (hour mod 8)` : 'not reached';
-    const title = text => element('th', {}, text);
-    const rows = s.curfew_memory.map((w, i) => element('tr', {},
-        element('td', {}, String(i)), element('td', {}, hhmm(w.start)), element('td', {}, hhmm(w.end)),
-        element('td', {}, w.on === null ? '-' : w.on ? 'on' : 'off')));
-    box.replaceChildren(element('table', {className: 'pets'},
-        element('thead', {}, element('tr', {}, title('Window'), title('Start'), title('End'), title('State'))),
-        element('tbody', {}, ...rows)));
-    box.hidden = false;
+    const form = document.getElementById('curfew-memory-controls');
+    form.hidden = !s.command_key;
+    document.getElementById('curfew-memory-note').hidden = !s.command_key;
+    if (!s.command_key) return;
+    const windows = s.curfew_memory ?? [null, null, null, null];
+    // a window not fully read (reach < 9, "on" null) is shown blank/off here: writing now would
+    // send that, which may not be the flap's real curfew -- see the write confirmation below
+    curfewMemoryUnknown = windows.map((w, i) => (w?.on ?? null) === null ? i : -1).filter(i => i >= 0);
+    // only on a change, so that times not yet written are kept
+    if (shownMemory !== JSON.stringify(windows)) {
+        shownMemory = JSON.stringify(windows);
+        windows.forEach((w, i) => {
+            // <input type=time> needs a zero-padded hour too, or the browser drops the value
+            form.elements[`ws${i}`].value = w?.start
+                ? `${String(w.start.hour).padStart(2, '0')}:${String(w.start.minute).padStart(2, '0')}` : '';
+            form.elements[`we${i}`].value = w?.end
+                ? `${String(w.end.hour).padStart(2, '0')}:${String(w.end.minute).padStart(2, '0')}` : '';
+            form.elements[`wo${i}`].checked = !!w?.on;
+        });
+    }
+    const verified = s.curfew_write?.verified ?? [false, false, false, false];
+    document.querySelectorAll('#curfew-memory-table tbody tr').forEach((row, i) => {
+        row.lastElementChild.textContent = verified[i] ? 'verified' : 'guessed';
+    });
+    const ready = !!s.command_key.ready;
+    document.getElementById('curfew-memory-read-button').disabled = !ready;
+    document.getElementById('curfew-memory-write-button').disabled = !ready;
+    setText('curfew-memory-status', s.curfew_write?.status ?? s.curfew_read_status ?? '');
+    setText('curfew-memory-note',
+        'Start, end and on are the flap\'s own curfew entries (type 0x12): read automatically once ' +
+        'the key is ready, so editing one window keeps the others. A "guessed" window\'s real time is ' +
+        'not known past byte 24 of the command: the flap may reject it, or apply a different time than ' +
+        'the one typed in.');
+    document.getElementById('curfew-memory-note').hidden = false;
+    const used = windows.filter(w => w?.on !== null && w?.on !== undefined).length;
+    setText('curfew-summary', `· ${used} window${used === 1 ? '' : 's'} read`);
+    // fetched once, not a form submission: the table then fills in on its own at the next
+    // status refresh, instead of starting blank and risking a write before it is read
+    if (ready && !s.curfew_memory && !curfewMemoryReadOnce) {
+        curfewMemoryReadOnce = true;
+        fetch('/command', {method: 'POST', headers: {'Content-Type': 'application/x-www-form-urlencoded'},
+            body: 'curfew_memory=read'});
+    }
 }
+
+// Same rule the flap itself (and the official hub) enforces: no two "on" windows may overlap
+// or coincide, wrapping at midnight (23:00-05:00 is 23:00-24:00 plus 00:00-05:00). Checked here
+// too, against the rejection flap_write_curfew_memory would send back, so a mistake does not
+// need a round trip to be caught. null if entries are fine, else why not.
+function curfewOverlapError(form) {
+    const minutes = hhmm => { const [h, m] = (hhmm || '0:00').split(':').map(Number); return h * 60 + m; };
+    const on = [0, 1, 2, 3].map(i => form.elements[`wo${i}`].checked);
+    const start = [0, 1, 2, 3].map(i => minutes(form.elements[`ws${i}`].value));
+    const end = [0, 1, 2, 3].map(i => minutes(form.elements[`we${i}`].value));
+    const ranges = i => end[i] > start[i] ? [[start[i], end[i]]] : [[start[i], 1440], [0, end[i]]];
+    for (let i = 0; i < 4; i++) {
+        if (!on[i]) continue;
+        if (start[i] === end[i]) return `window ${i} cannot start and end at the same time`;
+        for (let j = i + 1; j < 4; j++) {
+            if (on[j] && ranges(i).some(([as, ae]) => ranges(j).some(([bs, be]) => as < be && bs < ae))) {
+                return `windows ${i} and ${j} overlap or coincide`;
+            }
+        }
+    }
+    return null;
+}
+
+document.getElementById('curfew-memory-controls').addEventListener('submit', event => {
+    if (event.submitter?.value !== 'write') return;
+    const overlap = curfewOverlapError(event.target);
+    if (overlap) {
+        alert(`Cannot write: ${overlap}.`);
+        event.preventDefault();
+        return;
+    }
+    if (!curfewMemoryUnknown.length) return;
+    const list = curfewMemoryUnknown.join(', ');
+    if (!confirm(`Window${curfewMemoryUnknown.length > 1 ? 's' : ''} ${list} ${
+            curfewMemoryUnknown.length > 1 ? 'were' : 'was'} never fully read: writing now sends ${
+            curfewMemoryUnknown.length > 1 ? 'them' : 'it'} as the form currently shows (blank = off), ` +
+            'which may not be the flap\'s real curfew. Continue anyway?')) {
+        event.preventDefault();
+    }
+});
 
 document.getElementById('curfew-table').addEventListener('click', event => {
     if (!event.target.classList.contains('clear')) return;
@@ -212,11 +272,10 @@ function showControls(s) {
     document.getElementById('time-button').disabled = !s.command_key?.ready;
     document.getElementById('time-offset').disabled = !s.command_key?.ready;
     setText('time-state', s.time_set ?? 'sends what the other hub sends: UTC, no time zone');
-    document.getElementById('curfew-read-controls').hidden = !s.command_key;
-    document.getElementById('curfew-read-button').disabled = !s.command_key?.ready;
-    setText('curfew-read-state', s.curfew_read_status ?? '');
     showCurfewMemory(s);
-    document.getElementById('curfew-resolve-controls').hidden = !s.command_key;
+    // collapsed by default (no "open" attribute, see restoreViewState), not hidden: whether
+    // there is still something to solve is not a reason to take the option away
+    document.getElementById('curfew-resolve-card').hidden = !s.command_key;
     document.getElementById('curfew-resolve-button').disabled = !s.command_key?.ready;
     setText('curfew-resolve-state', s.curfew_resolve_status ?? 'type in the flap\'s real curfew, known some other way, to solve more of the key');
     const clock = s.record_clock;

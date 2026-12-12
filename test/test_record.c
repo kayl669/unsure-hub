@@ -199,6 +199,49 @@ static void test_no_key_from_frames_that_do_not_follow(void)
     CHECK(!rec_hear_command(&l, good.a, 18, UTC + 10, &key));
 }
 
+static void test_partial_key_without_ack(void)
+{
+    for (int s = 0; s < 120; s += 7) {
+        change_t c = change(0x0154, 0x11, 0x0154, UTC + s);
+        rec_learn_t l = { 0 };
+        rec_key_t key = { 0 };
+        CHECK(!rec_hear_command(&l, c.s, 25, UTC + s + 3, &key));
+        CHECK(!rec_partial_key(&l, &key));      // no report yet
+        rec_hear_report(&l, c.r, 69, UTC + s + 8);
+        CHECK(rec_partial_key(&l, &key));
+        CHECK(key.valid && !memcmp(key.hdr, HDR, 2));
+        const int known[] = { 4, 6, 7, 8, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24 };
+        for (unsigned i = 0; i < sizeof known / sizeof *known; i++) CHECK(key.k[known[i]] == stream(known[i]));
+        // the plain bytes 14..24 of the setting are then read right
+        uint8_t p[REC_KEY_LEN];
+        CHECK(rec_plain_command(&key, c.s, 25, p) == 25);
+        CHECK(!memcmp(p + 14, REC_FLAP, REC_TARGET_LEN) && p[21] == REC_KEEP_IN && p[23] == REC_FLAP_END);
+    }
+    // a setting of a chip, a report of another session or a damaged one gives nothing
+    change_t c = change(0x0154, 0x11, 0x0154, UTC);
+    rec_learn_t l = { 0 };
+    rec_key_t key = { 0 };
+    setting(c.s, CHIP, REC_OUTDOOR, 6, 0, 0x0cea, UTC);
+    rec_hear_command(&l, c.s, 25, UTC + 3, &key);
+    report(c.r, CHIP, REC_OUTDOOR, 6, 0x0154, UTC - 8);
+    rec_hear_report(&l, c.r, 69, UTC + 8);
+    CHECK(!rec_partial_key(&l, &key));
+    c = change(0x0154, 0x11, 0x0154, UTC);
+    for (int i = 17; i <= 22; i++) {
+        rec_learn_t d = { 0 };
+        uint8_t r[69];
+        memcpy(r, c.r, sizeof r);
+        r[i] ^= 0x20;
+        rec_hear_command(&d, c.s, 25, UTC + 3, &key);
+        rec_hear_report(&d, r, 69, UTC + 8);
+        CHECK(!rec_partial_key(&d, &key));
+    }
+    rec_learn_t late = { 0 };
+    rec_hear_command(&late, c.s, 25, UTC + 3, &key);
+    rec_hear_report(&late, c.r, 69, UTC + 60);
+    CHECK(!rec_partial_key(&late, &key));
+}
+
 static void test_other_reports_in_between(void)
 {
     change_t c = change(0x0154, 0x11, 0x0154, UTC);
@@ -409,34 +452,41 @@ static void test_other_types_and_time_command(void)
         { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
     };
     uint8_t wbuilt[REC_CURFEW_LEN], wplain[REC_CURFEW_LEN];
-    rec_build_curfew(&key, 0x0c11, UTC + 30, entries, wbuilt);
+    rec_build_curfew(&key, NULL, 0x0c11, UTC + 30, entries, wbuilt);
     CHECK(wbuilt[0] == 1 && wbuilt[1] == 0 && wbuilt[2] == (HDR[0] ^ 0x07) && wbuilt[3] == HDR[1]);
     for (int i = 4; i < REC_CURFEW_LEN; i++) wplain[i] = wbuilt[i] ^ (i < REC_KEY_LEN ? stream(i) : 0);
     CHECK(wplain[4] == REC_CURFEW_LEN - 2 && wplain[6] == REC_CURFEW && wplain[7] == 0);
     CHECK(wplain[8] == 0x11 && wplain[9] == 0x0c);
-    for (int i = 0; i < 8; i++) CHECK(wplain[14 + i] == 0);
+    for (int i = 0; i < 8; i++) CHECK(wplain[14 + i] == (i == 6 ? 0x07 : 0));
     // entry 0, read exactly as flap.c's curfew_window1_hint reads a real command: minute
-    // exact, hour to within a multiple of 8
+    // exact, hour from 5 bits of two bytes
     const uint8_t *e0 = wplain + 22;
     unsigned minute = ((unsigned)(e0[1] & 0x0f) << 2) | (e0[0] >> 6 & 3);
-    unsigned hour_mod8 = (((unsigned)(e0[1] >> 4 & 7) + 1) % 8);
-    CHECK(minute == 5 && hour_mod8 == 1 % 8);
+    unsigned hour = (unsigned)(e0[1] >> 4) | (e0[2] & 1) << 4;
+    CHECK(minute == 5 && hour == 1);
     CHECK((e0[8]) == 3);                                  // on
-    // entry 1, disabled, both ends at 0:00: minute 0 is byte 0, but hour 0 is stored as
-    // (0 + 7) % 8 = 7 in the high nibble of byte 1, not 0
+    // entry 1, disabled, both ends at 0:00: only the constants of every entry (0x1e, 0x6b)
     const uint8_t *e1 = wplain + 22 + 9;
-    CHECK(e1[0] == 0 && e1[1] == 0x70 && e1[4] == 0 && e1[5] == 0x70 && e1[8] == 6);
-    // entry 3's end, 12:31: minute exact, hour mod 8 the same way
+    CHECK(e1[0] == 0 && e1[1] == 0 && e1[2] == 0x1e && e1[3] == 0x6b && e1[4] == 0 && e1[5] == 0 &&
+          e1[6] == 0x1e && e1[7] == 0x6b && e1[8] == 6);
+    // entry 3's end, 12:31: minute and hour exact the same way
     const uint8_t *e3 = wplain + 22 + 27;
     minute = ((unsigned)(e3[5] & 0x0f) << 2) | (e3[4] >> 6 & 3);
-    hour_mod8 = (((unsigned)(e3[5] >> 4 & 7) + 1) % 8);
-    CHECK(minute == 31 && hour_mod8 == 12 % 8);
+    hour = (unsigned)(e3[5] >> 4) | (e3[6] & 1) << 4;
+    CHECK(minute == 31 && hour == 12);
     CHECK(e3[8] == 3);                                     // on
     check = 0xb9;
     for (int i = 4; i < REC_CURFEW_LEN; i++) {
         if (i != 5) check ^= wplain[i];
     }
     CHECK(check == 0);
+
+    // a typed local time goes to UTC with the opposite of the zone's offset, over midnight too
+    rec_curfew_entry_t z = { .start_hour = 0, .start_min = 30, .end_hour = 5, .end_min = 10, .on = true };
+    rec_curfew_shift(&z, -60);
+    CHECK(z.start_hour == 23 && z.start_min == 30 && z.end_hour == 4 && z.end_min == 10);
+    rec_curfew_shift(&z, 630);
+    CHECK(z.start_hour == 10 && z.start_min == 0 && z.end_hour == 14 && z.end_min == 40);
 }
 
 static void test_first_record_told_from_a_setting_command(void)
@@ -597,7 +647,7 @@ static void test_read_curfew_from_a_report(void)
         { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
     };
     uint8_t cmd[REC_CURFEW_LEN];
-    rec_build_curfew(&zero, 0x0001, UTC, want, cmd);
+    rec_build_curfew(&zero, NULL, 0x0001, UTC, want, cmd);
 
     uint8_t plain[80] = { 0 };
     plain[6] = 11;
@@ -619,21 +669,21 @@ static void test_read_curfew_from_a_report(void)
     CHECK(reach[0] == 0 && reach[1] == 0 && reach[2] == 0 && reach[3] == 0);
 
     // a deep key reaching past the last entry reads every window back exactly (the hour only
-    // to within a multiple of 8, as rec_build_curfew itself only ever placed it)
+    // exact)
     uint8_t deep[80];
     for (size_t i = 0; i < sizeof deep; i++) deep[i] = stream((int)i);
     CHECK(rec_read_curfew(deep, sizeof deep, raw, sizeof raw, got, reach));
     for (int i = 0; i < 4; i++) {
         CHECK(reach[i] == 9);
-        CHECK(got[i].start_min == want[i].start_min && got[i].start_hour == want[i].start_hour % 8);
-        CHECK(got[i].end_min == want[i].end_min && got[i].end_hour == want[i].end_hour % 8);
+        CHECK(got[i].start_min == want[i].start_min && got[i].start_hour == want[i].start_hour);
+        CHECK(got[i].end_min == want[i].end_min && got[i].end_hour == want[i].end_hour);
         CHECK(got[i].on == want[i].on);
     }
 
     // a reach stopping 4 bytes into entry 2 reads entries 0 and 1 in full, entry 2's start only
     CHECK(rec_read_curfew(deep, 35 + 9 + 9 + 4, raw, sizeof raw, got, reach));
     CHECK(reach[0] == 9 && reach[1] == 9 && reach[2] == 4 && reach[3] == 0);
-    CHECK(got[2].start_min == want[2].start_min && got[2].start_hour == want[2].start_hour % 8);
+    CHECK(got[2].start_min == want[2].start_min && got[2].start_hour == want[2].start_hour);
 
     // no curfew record in reach (the report answers some other state) is reported as not found
     uint8_t other[40] = { 0 };
@@ -657,7 +707,7 @@ static void test_extend_curfew_key_from_known_times(void)
         { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
     };
     uint8_t cmd[REC_CURFEW_LEN];
-    rec_build_curfew(&zero, 0x0001, UTC, want, cmd);
+    rec_build_curfew(&zero, NULL, 0x0001, UTC, want, cmd);
 
     uint8_t plain[80] = { 0 };
     plain[6] = 11;
@@ -723,45 +773,54 @@ static void test_jump_curfew_key_from_known_times(void)
         { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
     };
     uint8_t cmd[REC_CURFEW_LEN];
-    rec_build_curfew(&zero, 0x0001, UTC, want, cmd);
+    rec_build_curfew(&zero, NULL, 0x0001, UTC, want, cmd);
 
     uint8_t plain[80] = { 0 };
     plain[6] = 11;
     plain[7] = 0;
     plain[18] = 52;
     plain[19] = REC_CURFEW;
+    rec_pack_time(UTC + 3, plain + 23);    // the report's own time, a few seconds off the hub's
+    plain[33] = 0x07;                      // 00 00 00 00 00 00 07 00 at 27..34
     memcpy(plain + 35, cmd + 22, 36);
     uint8_t raw[80];
     for (size_t i = 0; i < sizeof raw; i++) raw[i] = (uint8_t)(plain[i] ^ stream((int)i));
 
     // a command key reaching only 24 -- nowhere near the entries at 35 -- still jumps there
     rec_deep_key_t key = { 0 };
-    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want) == 36);
+    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want, UTC) == 36);
     CHECK(key.valid && key.hdr[0] == 0x12 && key.hdr[1] == 0x34 && key.raw5 == 0x99);
-    CHECK(key.reach == REC_KEY_LEN);             // from the command key, not grown by this
+    CHECK(key.reach == 35);                      // the command key's, then the report's header
+    for (int i = 25; i < 35; i++) CHECK(key.k[i] == stream(i));
     CHECK(key.entries_at == 35 && key.entries_known == 36);
     for (int i = 35; i < 71; i++) CHECK(key.k[i] == stream(i));
 
+    // a key a capture solved one byte short of the command key's still gets the header
+    rec_deep_key_t shorter = { .valid = 1, .hdr = { 0x12, 0x34 }, .raw5 = 0x99, .reach = REC_KEY_LEN - 1 };
+    CHECK(rec_jump_curfew_key(&shorter, &command_key, raw, sizeof raw, want, UTC) == 36);
+    CHECK(shorter.reach == 35);
+    for (int i = 4; i < 71; i++) CHECK(shorter.k[i] == stream(i));
+
     // run again: every byte is now already known, and agrees, so nothing new is added
-    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want) == 0);
+    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, want, UTC) == 0);
 
     // a wrong table disagrees with a byte already solved
     rec_curfew_entry_t wrong[4];
     memcpy(wrong, want, sizeof wrong);
     wrong[0].start_min = 59;
-    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, wrong) == -1);
+    CHECK(rec_jump_curfew_key(&key, &command_key, raw, sizeof raw, wrong, UTC) == -1);
 
     // no command key at all: nothing to jump with
     rec_deep_key_t invalid = { 0 };
     rec_key_t no_command_key = { 0 };
-    CHECK(rec_jump_curfew_key(&invalid, &no_command_key, raw, sizeof raw, want) == 0);
+    CHECK(rec_jump_curfew_key(&invalid, &no_command_key, raw, sizeof raw, want, UTC) == 0);
 
     // the report falls short of the entries: as many bytes as it still carries, growing on a
     // later, fuller report of the same session rather than starting over
     rec_deep_key_t short_key = { 0 };
-    CHECK(rec_jump_curfew_key(&short_key, &command_key, raw, 35 + 10, want) == 10);
+    CHECK(rec_jump_curfew_key(&short_key, &command_key, raw, 35 + 10, want, UTC) == 10);
     CHECK(short_key.entries_known == 10);
-    CHECK(rec_jump_curfew_key(&short_key, &command_key, raw, sizeof raw, want) == 26);
+    CHECK(rec_jump_curfew_key(&short_key, &command_key, raw, sizeof raw, want, UTC) == 26);
     CHECK(short_key.entries_known == 36);
 
     // no curfew record in reach at all: nothing to jump to
@@ -771,13 +830,13 @@ static void test_jump_curfew_key_from_known_times(void)
     uint8_t other_raw[40];
     for (size_t i = 0; i < sizeof other_raw; i++) other_raw[i] = (uint8_t)(other[i] ^ stream((int)i));
     rec_deep_key_t key2 = { 0 };
-    CHECK(rec_jump_curfew_key(&key2, &command_key, other_raw, sizeof other_raw, want) == 0);
+    CHECK(rec_jump_curfew_key(&key2, &command_key, other_raw, sizeof other_raw, want, UTC) == 0);
 
     // a different session starts the key fresh, discarding an unrelated earlier solve
     rec_key_t other_session = { .valid = 1, .hdr = { 0xaa, 0xbb } };
     memcpy(other_session.k, command_key.k, REC_KEY_LEN);
     rec_deep_key_t stale = key;    // already solved for hdr 12 34
-    CHECK(rec_jump_curfew_key(&stale, &other_session, raw, sizeof raw, want) == 36);
+    CHECK(rec_jump_curfew_key(&stale, &other_session, raw, sizeof raw, want, UTC) == 36);
     CHECK(stale.hdr[0] == 0xaa && stale.hdr[1] == 0xbb);
 }
 
@@ -787,6 +846,7 @@ int main(void)
     test_key_learnt_from_a_change();
     test_no_key_from_frames_that_do_not_follow();
     test_other_reports_in_between();
+    test_partial_key_without_ack();
     test_read_and_build();
     test_list_request_answer_and_ack();
     test_refresh_number();

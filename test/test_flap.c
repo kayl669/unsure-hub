@@ -1932,12 +1932,14 @@ static void curfew_memory_report(const rec_curfew_entry_t entries[4], uint8_t ra
 {
     rec_key_t zero = { .valid = 1 };
     uint8_t cmd[REC_CURFEW_LEN];
-    rec_build_curfew(&zero, 1, UTC, entries, cmd);
+    rec_build_curfew(&zero, NULL, 1, UTC, entries, cmd);
     uint8_t plain[80] = { 0 };
     plain[4] = 80 - 2;
     plain[6] = 11;
     plain[18] = 52;
     plain[19] = REC_CURFEW;
+    rec_pack_time(UTC + 5, plain + 23);
+    plain[33] = 0x07;
     memcpy(plain + 35, cmd + 22, 36);
     raw[0] = 0x01;
     raw[1] = 0x55;
@@ -1967,7 +1969,7 @@ static void test_resolve_curfew_key(void)
     flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
     CHECK(!f.curfew_resolve.pending);
     CHECK(f.deep.key.valid && f.deep.key.entries_at == 35 && f.deep.key.entries_known == 36);
-    CHECK(f.deep.key.reach == REC_KEY_LEN);    // the command key's own: never grown by a jump
+    CHECK(f.deep.key.reach == 35);    // the command key's, then the report's header
     CHECK(strstr(f.curfew_resolve.status, "36"));
     // read straight back with the key just extended
     CHECK(f.curfew_read.got);
@@ -2477,6 +2479,53 @@ static void test_garbage_frames_are_safe(void)
     }
 }
 
+// The chained write: reads the curfew in the session, and only once the key reaches all four
+// windows writes what was asked, once -- or gives up if the reading is not the windows given.
+static void test_chained_curfew_write(void)
+{
+    flap_t f = make_records(true);
+    f.utc = UTC;
+    rec_curfew_entry_t entries[4] = {
+        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
+        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
+        { .start_hour = 2, .start_min = 30, .end_hour = 2, .end_min = 45, .on = false },
+        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
+    };
+    rec_curfew_entry_t wanted[4];
+    memcpy(wanted, entries, sizeof wanted);
+    wanted[1] = (rec_curfew_entry_t){ .start_hour = 8, .start_min = 0, .end_hour = 9, .end_min = 0, .on = true };
+    wanted[3].on = false;    // windows that overlap are refused
+
+    // without the windows the flap holds, nothing starts
+    flap_write_curfew_chained(&f, wanted, 0);
+    CHECK(!f.curfew_chain.active && strstr(f.curfew_write.status, "resolve"));
+
+    flap_resolve_curfew_key(&f, entries, 0);
+    uint8_t raw[80];
+    curfew_memory_report(entries, raw);
+    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
+    flap_tick(&f, utc_at(UTC + 70), 5000 + 61000);
+
+    // the key already covers all four windows: written at once, on the first tick
+    int before = spy.records;
+    flap_write_curfew_chained(&f, wanted, 70000);
+    CHECK(f.curfew_chain.active);
+    flap_tick(&f, utc_at(UTC + 71), 71000);
+    CHECK(!f.curfew_chain.active && f.curfew_write.pending && spy.records == before + 1);
+
+    // a key covering nothing yet: asks for a reading, then waits and gives up after ten minutes
+    flap_t g = make_records(true);
+    g.utc = UTC;
+    flap_resolve_curfew_key(&g, entries, 0);
+    flap_tick(&g, utc_at(UTC + 70), 61000);    // that reading times out
+    flap_write_curfew_chained(&g, wanted, 100000);
+    before = spy.records;
+    flap_tick(&g, utc_at(UTC + 100), 101000);
+    CHECK(g.curfew_chain.active && !g.curfew_write.pending && spy.records >= before);
+    flap_tick(&g, utc_at(UTC + 800), 100000 + 10 * 60 * 1000 + 1);
+    CHECK(!g.curfew_chain.active && strstr(g.curfew_write.status, "ten minutes"));
+}
+
 int main(void)
 {
     test_learns_key_and_pushes_after_parity();
@@ -2491,6 +2540,7 @@ int main(void)
     test_curfew_schedule_and_telemetry();
     test_state_request();
     test_resolve_curfew_key();
+    test_chained_curfew_write();
     test_records_curfew_other_windows();
     test_command_status_failures();
     test_curfew_written_into_the_flap();
