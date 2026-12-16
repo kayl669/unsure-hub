@@ -616,7 +616,7 @@ static void hub_handle(const rxf_t *r)
         if (txlen > 0 && direct) {
             // the flap's acknowledgement is then answered with 0x0a, as after any command
             txpkt[1] = hub_txseq++;
-            hub_tx(1, true, src, txpkt, txlen, false);
+            hub_tx(1, false, src, txpkt, txlen, false);    // no MAC ack request, as the official hub
             hub_log("online ", p, n);
             hub_log("txcmd ", txpkt, txlen);
             capture_note("txcmd ", txpkt, (size_t)txlen);
