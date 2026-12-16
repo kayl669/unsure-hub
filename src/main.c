@@ -400,8 +400,9 @@ static void hub_log(const char *ev, const uint8_t *p, int n)
 // (a curfew, say) needs the same three frames captured whole to solve its deep key.
 static void capture_note(const char *tag, const uint8_t *b, size_t n)
 {
+    int64_t now_s = (int64_t)time(NULL);    // a lock: not inside a critical section
     taskENTER_CRITICAL(&heard_mux);
-    capture_add(&capture, tag, b, n, (int64_t)time(NULL));
+    capture_add(&capture, tag, b, n, now_s);
     taskEXIT_CRITICAL(&heard_mux);
 }
 
@@ -679,8 +680,10 @@ static void listen_frame(const rxf_t *r)
 {
     int len = r->len - 2;    // strip FCS
     if (len < 3) return;
+    // time() takes a lock: never inside a critical section, where waiting for it aborts
+    int64_t now_s = (int64_t)time(NULL);
     taskENTER_CRITICAL(&heard_mux);
-    listen_frame_t f = listen_parse(&heard, r->d, (size_t)len, HUB_PAN, (int64_t)time(NULL));
+    listen_frame_t f = listen_parse(&heard, r->d, (size_t)len, HUB_PAN, now_s);
     bool shown = !has_filter || listen_involves(&f, listen_filter);
     taskEXIT_CRITICAL(&heard_mux);
     if (f.from == LISTEN_IGNORED) return;
@@ -723,7 +726,7 @@ static void listen_frame(const rxf_t *r)
         // drops frames of another session by itself)
         if (!capture.armed) capture_arm(&capture);
     }
-    capture_add(&capture, f.tag, f.payload, f.len, (int64_t)time(NULL));
+    capture_add(&capture, f.tag, f.payload, f.len, now_s);
     taskEXIT_CRITICAL(&heard_mux);
     if (new_session) bridge_on_session_open(f.payload, (int)f.len);
     // its commands teach how to send them: see record.h
@@ -788,6 +791,7 @@ static void listen_frame(const rxf_t *r)
         int txlen = 0;
         bool background = false;
         uint16_t number_used = 0;
+        int64_t now_s = (int64_t)time(NULL);    // a lock: not inside a critical section
         taskENTER_CRITICAL(&cmd_mux);
         if (cmd_retries > 0 && cmd_len > 0 && cmd_readonly) {
             txlen = cmd_len;
@@ -800,7 +804,7 @@ static void listen_frame(const rxf_t *r)
             // and the flap may check the time for freshness too, not just the number
             if (snap_key.valid) {
                 uint16_t number = (uint16_t)(snap_key.number + 1);
-                if (rec_refresh_number(&snap_key, number, (int64_t)time(NULL), txpkt, (size_t)txlen)) {
+                if (rec_refresh_number(&snap_key, number, now_s, txpkt, (size_t)txlen)) {
                     snap_key.number = number;
                     number_used = number;
                 }
