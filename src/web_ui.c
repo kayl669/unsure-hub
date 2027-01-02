@@ -445,6 +445,12 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
     }
     json_flush(js);
     bridge_add_opt_string(o, "chip_reading", f->list.status);
+    {
+        char ka[96];
+        flap_assign_status(f, ka, sizeof ka);
+        if (ka[0]) cJSON_AddStringToObject(o, "key_assign", ka);
+        cJSON_AddBoolToObject(o, "key_assign_busy", flap_assign_busy(f));
+    }
     bridge_add_opt_string(o, "time_set", f->time_set.status);
     if (f->record_clock.flap_utc) {
         // the time of the latest report of the flap, and how far it is from the hub when heard
@@ -521,7 +527,6 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
     }
     json_flush(js);
     bridge_add_opt_string(o, "curfew_read_status", f->curfew_read.status);
-    bridge_add_opt_string(o, "curfew_resolve_status", f->curfew_resolve.status);
     // whether writing window i now would use its real keystream, not a guess (flap.h)
     cJSON *write = cJSON_AddObjectToObject(o, "curfew_write");
     cJSON *verified = cJSON_AddArrayToObject(write, "verified");
@@ -1088,20 +1093,20 @@ static esp_err_t command_post(httpd_req_t *r)
         if ((ok = mode >= 0)) bridge_set_lock(mode);
     } else if (form_get(body, "chips", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "read"))) bridge_read_chips();
+    } else if (form_get(body, "assign_key", value, sizeof value, &too_long)) {
+        if ((ok = !strcmp(value, "new"))) bridge_assign_key();
     } else if (form_get(body, "session", value, sizeof value, &too_long)) {
         if ((ok = !strcmp(value, "new"))) bridge_request_new_session();
     } else if (form_get(body, "curfew_memory", value, sizeof value, &too_long)) {
         if (!strcmp(value, "read")) { ok = true; bridge_request_state(REC_CURFEW); }
-        else if (!strcmp(value, "resolve") || !strcmp(value, "write") || !strcmp(value, "chain")) {
+        else if (!strcmp(value, "write")) {
             rec_curfew_entry_t entries[4];
-            bool valid = curfew_entries_of_form(body, value[0] == 'r' ? 'r' : 'w', entries, &too_long);
+            bool valid = curfew_entries_of_form(body, 'w', entries, &too_long);
             if (!valid || too_long) {
                 return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
             }
             ok = true;
-            if (value[0] == 'r') bridge_resolve_curfew_key(entries);
-            else if (value[0] == 'c') bridge_write_curfew_chain(entries);
-            else bridge_write_curfew_memory(entries);
+            bridge_write_curfew_memory(entries);
         }
     } else if (form_get(body, "time", value, sizeof value, &too_long)) {
         char offset_text[8] = "";

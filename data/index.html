@@ -24,6 +24,11 @@
             <p><strong>Flap clock :</strong> <span id="flap-clock">-</span></p>
             <p><strong>Command key :</strong> <span id="command-key">-</span></p>
         </div>
+        <form method="POST" action="/command" class="controls" id="assign-controls" hidden>
+            <button type="submit" class="btn btn-light btn-small" name="assign_key" value="new"
+                    id="assign-button">Assign a new key</button>
+            <span class="muted" id="assign-state"></span>
+        </form>
         <p class="muted">Key bytes: <span class="key-s">session</span>
             <span class="key-c">command key</span> <span class="key-d">deep key</span>,
             faded when not known yet (<span class="key-unused">??</span> not used)</p>
@@ -133,31 +138,6 @@
                 <label class="muted">Log of <select name="filter" id="listen-filter-list"></select></label>
                 <button type="submit" class="btn btn-light btn-small">Show</button>
             </form>
-            <details id="curfew-resolve-card" hidden>
-                <summary>Resolve curfew key</summary>
-                <form method="POST" action="/command" id="curfew-resolve-controls">
-                    <div class="table-scroll">
-                        <table class="pets" id="curfew-resolve-table">
-                            <thead><tr><th>Window</th><th>Start</th><th>End</th><th>On</th></tr></thead>
-                            <tbody>
-                                <tr><td>0</td><td><input type="time" name="rs0"></td><td><input type="time" name="re0"></td>
-                                    <td><input type="checkbox" name="ro0"></td></tr>
-                                <tr><td>1</td><td><input type="time" name="rs1"></td><td><input type="time" name="re1"></td>
-                                    <td><input type="checkbox" name="ro1"></td></tr>
-                                <tr><td>2</td><td><input type="time" name="rs2"></td><td><input type="time" name="re2"></td>
-                                    <td><input type="checkbox" name="ro2"></td></tr>
-                                <tr><td>3</td><td><input type="time" name="rs3"></td><td><input type="time" name="re3"></td>
-                                    <td><input type="checkbox" name="ro3"></td></tr>
-                            </tbody>
-                        </table>
-                    </div>
-                    <div class="controls">
-                        <button type="submit" class="btn btn-light btn-small" name="curfew_memory" value="resolve"
-                                id="curfew-resolve-button" disabled>Resolve curfew key</button>
-                        <span class="muted" id="curfew-resolve-state"></span>
-                    </div>
-                </form>
-            </details>
             <div class="section-title" id="clock-title" hidden><h3>Clock of the flap</h3></div>
             <form method="POST" action="/command" class="controls" id="time-controls" hidden>
                 <button type="submit" class="btn btn-light btn-small" name="time" value="set" id="time-button"

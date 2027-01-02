@@ -8,6 +8,7 @@
 #include "cJSON.h"
 #include "esp_app_desc.h"
 #include "esp_log.h"
+#include "esp_random.h"
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_timer.h"
@@ -32,13 +33,13 @@
 
 static const char *TAG = "bridge";
 
-typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
+typedef enum { MSG_FRAME, MSG_TX, MSG_TX_ACK, MSG_BACKGROUND_ACK, MSG_REPUBLISH, MSG_SET_LOCK, MSG_RENAME,
                MSG_PASSAGE_DIR, MSG_ADD_PET, MSG_SET_LOCATION,
                MSG_HUB_FRAME, MSG_SET_ACCESS, MSG_SET_CURFEW, MSG_CURFEW_TIMES, MSG_CONNECTED,
                MSG_READ_CHIPS, MSG_SET_TIME, MSG_REMOVE_CHIP, MSG_CURFEW_WINDOW, MSG_REQUEST_STATE,
-               MSG_SOLVE_FURTHER, MSG_RESOLVE_CURFEW_KEY, MSG_WRITE_CURFEW_MEMORY, MSG_NUMBER_USED,
-               MSG_SESSION_OPEN, MSG_REPLAY_FRAME, MSG_WRITE_CURFEW_CHAIN, MSG_NEW_SESSION,
-               MSG_CURFEW_WRITE_SWEPT } msg_type_t;
+               MSG_SOLVE_FURTHER, MSG_WRITE_CURFEW_MEMORY, MSG_NUMBER_USED,
+               MSG_SESSION_OPEN, MSG_REPLAY_FRAME, MSG_NEW_SESSION,
+               MSG_CURFEW_WRITE_SWEPT, MSG_ASSIGN_KEY } msg_type_t;
 
 typedef struct {
     uint8_t type;
@@ -772,6 +773,11 @@ void bridge_on_tx(bool acked)
     post(acked ? MSG_TX_ACK : MSG_TX, NULL, 0);
 }
 
+void bridge_on_background_ack(void)
+{
+    post(MSG_BACKGROUND_ACK, NULL, 0);
+}
+
 // MSG_PASSAGE_DIR: the passage id followed by the direction.
 void bridge_label_passage(uint32_t passage, flap_dir_t dir)
 {
@@ -841,6 +847,13 @@ void bridge_on_connect(void)
 void bridge_read_chips(void)
 {
     post(MSG_READ_CHIPS, NULL, 0);
+}
+
+void bridge_assign_key(void)
+{
+    uint8_t key[16];
+    esp_fill_random(key, sizeof key);
+    post(MSG_ASSIGN_KEY, key, sizeof key);
 }
 
 void bridge_solve_further(void)
@@ -922,19 +935,9 @@ static void post_curfew_entries(msg_type_t type, const rec_curfew_entry_t entrie
     post(type, data, sizeof data);
 }
 
-void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4])
-{
-    post_curfew_entries(MSG_RESOLVE_CURFEW_KEY, entries);
-}
-
 void bridge_write_curfew_memory(const rec_curfew_entry_t entries[4])
 {
     post_curfew_entries(MSG_WRITE_CURFEW_MEMORY, entries);
-}
-
-void bridge_write_curfew_chain(const rec_curfew_entry_t entries[4])
-{
-    post_curfew_entries(MSG_WRITE_CURFEW_CHAIN, entries);
 }
 
 void bridge_set_pet_access(int slot, int access)
@@ -1133,6 +1136,9 @@ static void bridge_task(void *arg)
             case MSG_TX_ACK:
                 flap_command_progress(&s_flap, m.type == MSG_TX_ACK);
                 break;
+            case MSG_BACKGROUND_ACK:
+                flap_background_acked(&s_flap);
+                break;
             case MSG_REPUBLISH:
                 s_push = 0;    // the entities first, then the states
                 break;
@@ -1141,6 +1147,9 @@ static void bridge_task(void *arg)
                 break;
             case MSG_READ_CHIPS:
                 flap_read_chips(&s_flap, now_ms());
+                break;
+            case MSG_ASSIGN_KEY:
+                if (m.len == 16) flap_assign_key(&s_flap, m.data, now_ms());
                 break;
             case MSG_NEW_SESSION:
                 hub_queue_new_session();
@@ -1177,12 +1186,6 @@ static void bridge_task(void *arg)
                 if (m.data[0] == REC_CURFEW) flap_read_curfew(&s_flap, now_ms());
                 else flap_request_state(&s_flap, m.data[0], now_ms());
                 break;
-            case MSG_RESOLVE_CURFEW_KEY: {
-                rec_curfew_entry_t entries[4];
-                decode_curfew_entries(entries, m.data);
-                flap_resolve_curfew_key(&s_flap, entries, now_ms());
-                break;
-            }
             case MSG_WRITE_CURFEW_MEMORY: {
                 rec_curfew_entry_t entries[4];
                 decode_curfew_entries(entries, m.data);
@@ -1192,12 +1195,6 @@ static void bridge_task(void *arg)
                 // the time its own answering report and our ack of it come around
                 hub_capture_arm();
                 flap_write_curfew_memory(&s_flap, entries, now_ms());
-                break;
-            }
-            case MSG_WRITE_CURFEW_CHAIN: {
-                rec_curfew_entry_t entries[4];
-                decode_curfew_entries(entries, m.data);
-                flap_write_curfew_chained(&s_flap, entries, now_ms());
                 break;
             }
             case MSG_SET_CURFEW:

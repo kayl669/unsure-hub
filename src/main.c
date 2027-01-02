@@ -712,9 +712,7 @@ static void hub_handle(const rxf_t *r)
         taskEXIT_CRITICAL(&cmd_mux);
 
         if (txlen > 0 && direct) {
-            // 0x0e (opens a session) carries a fixed 01 there, not this hub's own sequence
-            // (docs/PROTOCOL.md): every other command does use hub_txseq.
-            if (txpkt[0] != 0x0e) txpkt[1] = hub_txseq++;
+            txpkt[1] = hub_txseq++;
             if (sweep_active && txlen == 59) {
                 sweep_seq = txpkt[1];
                 ESP_LOGW("SWEEP", "curfew write check byte delta %02x", sweep_delta);
@@ -793,18 +791,22 @@ static void hub_handle(const rxf_t *r)
         hub_tx(1, false, src, out, 4, false);
         hub_log(was_waiting ? "txcmd-ack " : "ack ", p, n);
         if (was_waiting && !background) bridge_on_tx(true);
+        else if (was_waiting) bridge_on_background_ack();
     } else if (p[0] == 0x0a && n > 1) {
         dev_ctr = p[1];
         hub_log("resync ", p, n);
     } else if (p[0] == 0x03 && n > 1) {
-        // the flap's own answer to 0x0e (docs/PROTOCOL.md): "03 <flap seq> 01 00", it now uses
-        // a new session, whose key this hub does not have -- everything learnt for the old one
-        // (command key, deep key) must be learnt again from scratch.
         dev_ctr = p[1];
+        bool was_bg = false;
         taskENTER_CRITICAL(&cmd_mux);
-        if (cmd_waiting_ack) { cmd_waiting_ack = false; cmd_retries = 0; }
+        if (cmd_waiting_ack) {
+            was_bg = cmd_background;
+            cmd_waiting_ack = false;
+            cmd_retries = 0;
+        }
         taskEXIT_CRITICAL(&cmd_mux);
         hub_log("newsession ", p, n);
+        if (was_bg) bridge_on_background_ack();
     } else {
         hub_log("unknown ", p, n);
     }

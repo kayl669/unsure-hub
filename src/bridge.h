@@ -29,6 +29,7 @@ void bridge_replay_frame(const uint8_t *frame, size_t n);
 // Tells flap.c (flap_record_number_used) the record number listen_frame actually re-stamped and sent.
 void bridge_on_number_used(uint16_t number);
 void bridge_on_tx(bool acked);
+void bridge_on_background_ack(void);
 // Calibration of the passages of long reports, see flap_label_passage.
 void bridge_label_passage(uint32_t passage, flap_dir_t dir);
 // Adds the pet of a chip number read from the flap, see flap_add_pet.
@@ -63,17 +64,11 @@ void bridge_request_new_session(void);
 // acknowledgement the normal attempt never got, after it already gave up. sent is the 59-byte
 // frame as first queued, before the sweep's own correction.
 void bridge_note_curfew_write_swept(unsigned delta, const uint8_t *sent, size_t n);
-// Reads the flap's curfew memory and extends the deep key from entries, the times and on/off
-// state known some other way to be the real ones (flap_resolve_curfew_key).
-// The offset of the hub's local time to UTC now, in minutes.
 int bridge_utc_offset_min(void);
-void bridge_resolve_curfew_key(const rec_curfew_entry_t entries[4]);
-// Writes a curfew into a flap using records (flap_write_curfew_memory).
 void bridge_write_curfew_memory(const rec_curfew_entry_t entries[4]);
-// Writes it in the first session whose key covers all four windows (flap_write_curfew_chained).
-void bridge_write_curfew_chain(const rec_curfew_entry_t entries[4]);
 // Reads the chips of the memory of the flap now (flap_read_chips).
 void bridge_read_chips(void);
+void bridge_assign_key(void);
 // Tries to solve the key of a command reaching further than a setting, from the frames frozen
 // by a capture armed on the listening page (flap_solve_further).
 void bridge_solve_further(void);

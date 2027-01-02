@@ -293,6 +293,10 @@ function showControls(s) {
     const ready = !s.command_key || s.command_key.ready;
     showLock(s, ready);
     showCurfew(s, ready);
+    // key assignment
+    document.getElementById('assign-controls').hidden = !s.session;
+    document.getElementById('assign-button').disabled = s.key_assign_busy;
+    setText('assign-state', s.key_assign ?? '');
     // only a flap using records tells its chips
     document.getElementById('chip-controls').hidden = !s.command_key;
     const reading = s.chip_reading === 'reading';
@@ -304,11 +308,6 @@ function showControls(s) {
     document.getElementById('time-offset').disabled = !s.command_key?.ready;
     setText('time-state', s.time_set ?? 'sends what the other hub sends: UTC, no time zone');
     showCurfewMemory(s);
-    // collapsed by default (no "open" attribute, see restoreViewState), not hidden: whether
-    // there is still something to solve is not a reason to take the option away
-    document.getElementById('curfew-resolve-card').hidden = !s.command_key;
-    document.getElementById('curfew-resolve-button').disabled = !s.command_key?.ready;
-    setText('curfew-resolve-state', s.curfew_resolve_status ?? 'type in the flap\'s real curfew, known some other way, to solve more of the key');
     const clock = s.record_clock;
     document.getElementById('clock-state').hidden = !clock;
     if (clock) {
@@ -701,36 +700,6 @@ document.getElementById('listen').addEventListener('submit', event => {
         event.preventDefault();
     }
 });
-// The curfew-resolve table is never sent back by the hub (nothing of it is kept there): kept
-// in the browser instead, so what was typed in survives a reload of the page.
-const CURFEW_RESOLVE_STORAGE = 'curfewResolveTimes';
-
-function curfewResolveFields() {
-    return [...document.getElementById('curfew-resolve-table').querySelectorAll('input')];
-}
-
-function saveCurfewResolveTable() {
-    const data = {};
-    curfewResolveFields().forEach(input => {
-        data[input.name] = input.type === 'checkbox' ? input.checked : input.value;
-    });
-    localStorage.setItem(CURFEW_RESOLVE_STORAGE, JSON.stringify(data));
-}
-
-function restoreCurfewResolveTable() {
-    let saved;
-    try { saved = JSON.parse(localStorage.getItem(CURFEW_RESOLVE_STORAGE)); } catch { saved = null; }
-    if (!saved) return;
-    curfewResolveFields().forEach(input => {
-        if (!(input.name in saved)) return;
-        if (input.type === 'checkbox') input.checked = saved[input.name];
-        else input.value = saved[input.name];
-    });
-}
-
-restoreCurfewResolveTable();
-document.getElementById('curfew-resolve-table').addEventListener('input', saveCurfewResolveTable);
-
 // Every button here is a plain form submit, reloading the page: remembers the scroll position
 // and which <details> sections were open across that reload, so clicking one does not also
 // throw the view back to the top with everything collapsed to its default.
