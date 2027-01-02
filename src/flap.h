@@ -21,7 +21,6 @@
 #define FLAP_KEY_BYTES       (FLAP_KEY_LEN - REC_KEY_FIRST)
 #define FLAP_DEDUP_SLOTS     32
 #define FLAP_CMD_TIMEOUT_MS  30000
-#define FLAP_CURFEW_RETRY_MS 60000     // after a lock change of the curfew which failed
 #define FLAP_PENDING_FRAMES  8          // commands and reports kept for a key learnt later
 // reading the memory of a flap using records
 #define FLAP_LIST_WAIT_MS    20000     // after the flap connects
@@ -52,7 +51,6 @@ enum {
     FLAP_LOCK_KEEP_IN,
     FLAP_LOCK_KEEP_OUT,
     FLAP_LOCK_LOCKED,
-    FLAP_LOCK_CURFEW,
     FLAP_LOCK_COUNT
 };
 
@@ -85,18 +83,9 @@ typedef enum {
     FLAP_PUB_PASSAGE,   // a new record of a long report: the newest of passages[]
 } flap_pub_t;
 
-// Curfew windows of the hub besides the first one.
-#define FLAP_CURFEW_EXTRA 3
-
 typedef struct {
     char pets[FLAP_MAX_PETS][FLAP_NAME_LEN];    // index = pet slot - 1, "" = not configured
     bool toggle_on_in;
-    uint16_t fallback_lock_min;                 // curfew times, minutes after midnight
-    uint16_t fallback_unlock_min;               // (flap_set_curfew_times)
-    struct {                                    // more windows, like the four of the official hub:
-        uint16_t lock_min, unlock_min;          // the hub applies them with the first one, to a
-        bool on;                                // flap using records (flap_set_curfew_window)
-    } extra[FLAP_CURFEW_EXTRA];
     uint8_t numbers[FLAP_MAX_PETS][FLAP_CHIP_LEN];    // chip number of each slot, see flap_parse_chips
     uint8_t numbered;                           // bit slot-1 set = the slot has a chip number
     uint16_t home_country;                      // see flap_country_number, 0 = unknown
@@ -203,10 +192,13 @@ typedef struct {
         rec_deep_key_t deep;                    // the same session's key further, from a capture or a curfew read
         flap_access_t chips[FLAP_MAX_PETS];
     } records;                  // states saved before it existed end here
-    uint8_t hub_curfew;         // the hub applies the curfew times to a flap using records
+    uint8_t _reserved_curfew;   // was hub_curfew; kept for stored state layout
                                 // states saved before it existed end here
     uint16_t battery_mv;        // battery of a flap using records, 0 = battery.adc holds it;
                                 // within the former padding: no change of the stored size
+                                // states saved before it existed end here
+    rec_curfew_entry_t curfew_entries[4];   // last known curfew in the flap (UTC)
+    bool curfew_entries_valid;
 } flap_state_t;
 
 typedef struct {
@@ -285,15 +277,7 @@ typedef struct {
     int pending_pet;        // slot of the access command in flight, 0 = none
     uint8_t pending_access; // its value (record.h)
     int64_t pet_deadline_ms;
-    int curfew_sent, curfew_applied;    // lock mode of the hub curfew, -1 = none yet
-    int64_t curfew_retry_ms;
-    struct {                    // writing the curfew into a flap which keeps its own
-        uint8_t step;           // 0 = idle, else the number of the write in flight
-        bool acked;             // that write
-        bool enable;            // then turn the curfew on
-        uint16_t lock_min, unlock_min;      // the times being written
-        int64_t deadline_ms;
-    } schedule;
+    // (curfew_sent, curfew_applied, curfew_retry_ms, schedule removed: the flap keeps its own)
     struct {                    // reading the memory of the flap
         bool wanted;            // to be started at next_ms
         uint8_t step;           // 0 = idle, 1 = requested, 2 = receiving its records
@@ -424,13 +408,6 @@ void flap_note_curfew_write_swept(flap_t *f, unsigned delta, const uint8_t *sent
 void flap_refuse_time(flap_t *f, const char *reason);
 // Reports such a reading that cannot be started at all.
 void flap_refuse_chips(flap_t *f, const char *reason);
-// Turns the curfew on or off. A flap using records is not told about it: the hub keeps it
-// in at the curfew times and unlocks it otherwise, until another lock mode is chosen or the
-// curfew is turned off, which unlocks the flap.
-void flap_request_curfew(flap_t *f, bool on, int64_t now_ms);
-bool flap_curfew_enabled(const flap_t *f);
-// The lock mode to show: Curfew while the hub applies the curfew, else that of the flap.
-int flap_reported_lock(const flap_t *f);
 // Sets what a pet may do (FLAP_ACCESS_*).
 void flap_request_access(flap_t *f, int slot, int access, int64_t now_ms);
 // Removes the chip of a pet from the memory of the flap, as the official hub does when a pet
@@ -504,26 +481,8 @@ void flap_background_acked(flap_t *f);
 // curfew times. A flap using records only has one while the hub applies it.
 bool flap_in_curfew(const flap_t *f, flap_time_t t);
 void flap_curfew_window(const flap_t *f, uint16_t *lock_min, uint16_t *unlock_min);
-// Sets the curfew times of cfg, in minutes of the day: those of the hub curfew, and of the
-// curfew sensor for a flap which has not told its own.
-void flap_set_curfew_times(flap_t *f, uint16_t lock_min, uint16_t unlock_min);
-// The other windows of the curfew of the hub, "HH:MM-HH:MM,HH:MM-HH:MM,HH:MM-HH:MM": an empty
-// entry is a window not used. The hub keeps the flap in whenever the time is in the first window
-// or in one of these. Below: that text for the windows of cfg, and the reverse (false if the
-// text is not that).
-void flap_format_curfew_extra(const flap_cfg_t *cfg, char *out, size_t size);
-bool flap_parse_curfew_extra(const char *spec, flap_cfg_t *cfg);
-// One window by number, 0 = the first one (the times of flap_set_curfew_times), 1 to 3 = the
-// others, as "HH:MM-HH:MM" or "" when not used (the first one only for a flap using records).
-// False, and nothing changed, if the text is not that.
-void flap_format_curfew_window(const flap_cfg_t *cfg, int n, char *out, size_t size);
 // Minutes since midnight (0..1439) as "HH:MM".
 void flap_format_hhmm(unsigned minutes, char out[6]);
-bool flap_set_curfew_window(flap_t *f, int n, const char *text);
-// Writes those times into a flap keeping its own curfew, one register per check-in; nothing
-// for a flap using records. A curfew requested meanwhile is turned on afterwards, another
-// lock mode stops the writing. A failure is reported like that of a command.
-void flap_write_curfew(flap_t *f, int64_t now_ms);
 const char *flap_lock_name(int mode);               // "Unknown" for an invalid mode
 const char *flap_curfew_state_name(uint8_t code);    // register 519's own code; NULL if not 1..3
 int flap_lock_from_name(const char *name);          // -1 if not a mode name

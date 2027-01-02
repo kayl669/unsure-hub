@@ -82,7 +82,7 @@ static flap_t make(bool preload, bool toggle)
 {
     memset(&spy, 0, sizeof spy);
     spy.lock_ok = spy.write_ok = true;
-    flap_cfg_t cfg = { .toggle_on_in = toggle, .fallback_lock_min = 18 * 60 + 30, .fallback_unlock_min = 6 * 60 };
+    flap_cfg_t cfg = { .toggle_on_in = toggle };
     CHECK(flap_parse_pets("1:Luna, 2:Milo", cfg.pets));
     flap_t f;
     flap_init(&f, &cfg, &OPS, NULL);
@@ -311,7 +311,7 @@ static void test_curfew_schedule_and_telemetry(void)
 static void test_command_status_failures(void)
 {
     flap_t f = make(true, false);
-    f.st.lock_mode = FLAP_LOCK_CURFEW;
+    f.st.lock_mode = FLAP_LOCK_LOCKED;
     flap_command_progress(&f, false);
     CHECK(!strcmp(f.cmd_status, "transmitted"));
     flap_command_progress(&f, true);
@@ -333,78 +333,13 @@ static void test_command_status_failures(void)
     CHECK(!strcmp(f.cmd_status, "confirmed") && spy.failures == 2);
 
     spy.lock_ok = false;
-    flap_request_lock(&f, FLAP_LOCK_CURFEW, 4000000);
+    flap_request_lock(&f, FLAP_LOCK_LOCKED, 4000000);
     CHECK(f.pending_target < 0 && spy.failures == 3);
 
     flap_refuse_lock(&f, FLAP_LOCK_KEEP_OUT, "listening");
     CHECK(!strcmp(f.cmd_status, "failed: listening") && spy.failures == 4 && spy.locks == 4);    // not sent
     flap_refuse_lock(&f, 9, "listening");
     CHECK(spy.failures == 4);
-}
-
-// acknowledges the write in flight and lets the next one go
-static void next_write(flap_t *f, int64_t ms)
-{
-    flap_command_progress(f, true);
-    flap_tick(f, at(10, 0, 0), ms);
-}
-
-static void test_curfew_written_into_the_flap(void)
-{
-    flap_t f = make(true, false);
-    flap_set_curfew_times(&f, 21 * 60 + 15, 7 * 60 + 30);
-    flap_write_curfew(&f, 0);
-    CHECK(spy.writes == 1 && spy.last_reg == 520 && spy.last_val == 21);
-    CHECK(!strcmp(f.cmd_status, "sending curfew times"));
-    flap_command_progress(&f, false);               // transmitted: wait for the ack
-    flap_tick(&f, at(10, 0, 0), 1000);
-    CHECK(spy.writes == 1);
-    next_write(&f, 2000);
-    CHECK(spy.writes == 2 && spy.last_reg == 521 && spy.last_val == 15);
-    next_write(&f, 3000);
-    CHECK(spy.writes == 3 && spy.last_reg == 522 && spy.last_val == 7);
-    next_write(&f, 4000);
-    CHECK(spy.writes == 4 && spy.last_reg == 523 && spy.last_val == 30);
-    next_write(&f, 5000);
-    CHECK(spy.writes == 4 && spy.locks == 0 && !strcmp(f.cmd_status, "curfew times written"));
-
-    // turned on while writing: the state, then the lock mode, after the times
-    flap_write_curfew(&f, 10000);
-    flap_request_curfew(&f, true, 10000);
-    CHECK(spy.locks == 0);
-    for (int i = 1; i <= 4; i++) next_write(&f, 10000 + i);
-    CHECK(spy.writes == 9 && spy.last_reg == FLAP_REG_CURFEW && spy.last_val == FLAP_CURFEW_STATE_ON);
-    next_write(&f, 10010);
-    CHECK(spy.locks == 1 && spy.last_lock == FLAP_LOCK_CURFEW);
-
-    // saved again while writing: written again afterwards
-    f.pending_target = -1;
-    flap_write_curfew(&f, 20000);
-    next_write(&f, 20001);
-    flap_set_curfew_times(&f, 22 * 60, 7 * 60 + 30);
-    flap_write_curfew(&f, 20002);                   // already writing
-    CHECK(spy.writes == 11);
-    for (int i = 0; i < 3; i++) next_write(&f, 20003 + i);
-    CHECK(spy.writes == 14 && spy.last_reg == 520 && spy.last_val == 22 && spy.failures == 0);
-
-    // another lock mode stops the writing
-    flap_request_lock(&f, FLAP_LOCK_UNLOCKED, 30000);
-    CHECK(!f.schedule.step && spy.failures == 1 && spy.locks == 2);
-}
-
-static void test_curfew_write_failures(void)
-{
-    flap_t f = make(false, false);                  // no verified key
-    flap_write_curfew(&f, 0);
-    CHECK(!spy.writes && spy.failures == 1 && strstr(spy.reason, "key verification"));
-
-    flap_t g = make(true, false);
-    flap_write_curfew(&g, 0);
-    flap_tick(&g, at(10, 0, 0), FLAP_CMD_TIMEOUT_MS);
-    CHECK(!g.schedule.step && spy.failures == 1 && strstr(spy.reason, "no answer"));
-    spy.write_ok = false;                           // busy, or listening
-    flap_write_curfew(&g, 100000);
-    CHECK(!g.schedule.step && spy.failures == 2);
 }
 
 static void test_lock_refused_without_verified_key(void)
@@ -445,7 +380,7 @@ static void test_toggle_on_in(void)
     CHECK(f.st.location[0] == FLAP_LOC_OUTSIDE && f.st.last_event.dir == FLAP_DIR_OUT);
     pet_event(&f, 12, 10, 1, 0x61, 200000);
     CHECK(f.st.location[0] == FLAP_LOC_INSIDE);
-    f.st.lock_mode = FLAP_LOCK_CURFEW;
+    f.st.lock_mode = FLAP_LOCK_LOCKED;
     pet_event(&f, 20, 0, 1, 0x61, 300000);
     CHECK(f.st.location[0] == FLAP_LOC_INSIDE && f.st.last_event.dir == FLAP_DIR_IN);
     f.st.lock_mode = FLAP_LOCK_KEEP_IN;
@@ -473,15 +408,18 @@ static void test_unknown_exit_inference(void)
 static void test_curfew_wrap_and_tried_to_go_out(void)
 {
     flap_t f = make(true, false);
+    CHECK(!flap_in_curfew(&f, at(18, 30, 0)));
+    f.st.curfew.valid = true;
+    f.st.curfew.lock_min = 18 * 60 + 30;
+    f.st.curfew.unlock_min = 6 * 60;
     CHECK(flap_in_curfew(&f, at(18, 30, 0)) && flap_in_curfew(&f, at(23, 59, 0)));
     CHECK(flap_in_curfew(&f, at(0, 0, 0)) && flap_in_curfew(&f, at(5, 59, 0)));
     CHECK(!flap_in_curfew(&f, at(6, 0, 0)) && !flap_in_curfew(&f, at(12, 0, 0)));
     CHECK(!flap_in_curfew(&f, (flap_time_t){ 0 }));
-    f.st.curfew.valid = true;
     f.st.curfew.lock_min = 9 * 60;
     f.st.curfew.unlock_min = 17 * 60;
     CHECK(flap_in_curfew(&f, at(9, 0, 0)) && flap_in_curfew(&f, at(16, 59, 0)) && !flap_in_curfew(&f, at(17, 0, 0)));
-    f.st.lock_mode = FLAP_LOCK_CURFEW;
+    f.st.lock_mode = FLAP_LOCK_LOCKED;
     f.st.location[0] = FLAP_LOC_INSIDE;
     pet_event(&f, 10, 0, 1, 0x62, 100000);
     CHECK(f.st.last_event.dir == FLAP_DIR_TRIED_OUT && f.st.location[0] == FLAP_LOC_INSIDE);
@@ -1301,168 +1239,8 @@ static void test_records_locked_and_repeated_requests(void)
     CHECK(f.st.lock_mode == FLAP_LOCK_LOCKED && !strcmp(f.cmd_status, "confirmed"));
 }
 
-static flap_time_t clock_at(int hour, int min)
-{
-    flap_time_t t = utc_at(UTC);
-    t.hour = (uint8_t)hour;
-    t.min = (uint8_t)min;
-    return t;
-}
 
-// make_records keeps the flap in from 18:30 to 06:00.
-static void test_records_curfew_applied_by_the_hub(void)
-{
-    flap_t f = make_records(true);
-    flap_tick(&f, clock_at(12, 0), 0);
-    CHECK(spy.records == 0 && !flap_curfew_enabled(&f));
-    flap_request_lock(&f, FLAP_LOCK_CURFEW, 0);      // as chosen in the lock modes
-    CHECK(flap_curfew_enabled(&f) && flap_reported_lock(&f) == FLAP_LOCK_CURFEW && spy.failures == 0);
-    flap_tick(&f, clock_at(12, 0), 100);             // outside the times: unlocked
-    CHECK(spy.records == 1 && sent_value(&f) == REC_UNLOCKED);
-    confirm(&f, REC_UNLOCKED, UTC + 5, 5000);
-    flap_tick(&f, clock_at(12, 1), 60000);
-    flap_tick(&f, clock_at(18, 29), 200000);
-    CHECK(spy.records == 1 && flap_reported_lock(&f) == FLAP_LOCK_CURFEW);
 
-    flap_tick(&f, clock_at(18, 30), 300000);
-    CHECK(spy.records == 2 && sent_value(&f) == REC_KEEP_IN);
-    // no answer: sent again a minute after the failure at the earliest
-    flap_tick(&f, clock_at(18, 31), 300000 + FLAP_CMD_TIMEOUT_MS);
-    CHECK(spy.failures == 1 && spy.records == 2);
-    flap_tick(&f, clock_at(18, 31), 300000 + FLAP_CURFEW_RETRY_MS);
-    CHECK(spy.records == 3 && sent_value(&f) == REC_KEEP_IN);
-    confirm(&f, REC_KEEP_IN, UTC + 400, 365000);
-    flap_tick(&f, clock_at(23, 0), 900000);
-    flap_tick(&f, clock_at(5, 59), 1000000);
-    CHECK(spy.records == 3 && f.st.lock_mode == FLAP_LOCK_KEEP_IN);
-    flap_tick(&f, clock_at(6, 0), 1100000);
-    CHECK(spy.records == 4 && sent_value(&f) == REC_UNLOCKED);
-    confirm(&f, REC_UNLOCKED, UTC + 1105, 1105000);
-
-    // kept after a restart, and applied again
-    flap_t g;
-    flap_init(&g, &f.cfg, &f.ops, &f.st);
-    CHECK(flap_curfew_enabled(&g));
-    flap_tick(&g, clock_at(20, 0), 0);
-    CHECK(spy.records == 5);
-}
-
-static void test_curfew_times_changed_while_running(void)
-{
-    flap_t f = make_records(true);
-    flap_request_curfew(&f, true, 0);
-    flap_tick(&f, clock_at(12, 0), 100);
-    confirm(&f, REC_UNLOCKED, UTC + 5, 5000);
-    flap_tick(&f, clock_at(12, 0), 6000);
-    CHECK(spy.records == 1);
-    f.cfg_dirty = false;
-    flap_set_curfew_times(&f, 11 * 60, 13 * 60);     // the present time is now inside
-    uint16_t lo, hi;
-    flap_curfew_window(&f, &lo, &hi);
-    CHECK(f.cfg_dirty && lo == 11 * 60 && hi == 13 * 60);
-    flap_tick(&f, clock_at(12, 0), 7000);
-    CHECK(spy.records == 2 && sent_value(&f) == REC_KEEP_IN);
-    flap_set_curfew_times(&f, 24 * 60, 0);           // refused
-    CHECK(f.cfg.fallback_lock_min == 11 * 60);
-    // times once reported by the flap do not replace those of the hub curfew
-    f.st.curfew.valid = true;
-    f.st.curfew.lock_min = 60;
-    flap_curfew_window(&f, &lo, &hi);
-    CHECK(lo == 11 * 60 && hi == 13 * 60);
-    // nothing to write into it: its curfew is that of the hub
-    flap_write_curfew(&f, 8000);
-    CHECK(!spy.writes && !f.schedule.step && spy.failures == 0);
-}
-
-static void test_records_have_no_curfew_but_that_of_the_hub(void)
-{
-    flap_t f = make_records(true);
-    CHECK(!flap_in_curfew(&f, clock_at(20, 0)));
-    f.st.hub_curfew = 1;
-    CHECK(flap_in_curfew(&f, clock_at(20, 0)) && !flap_in_curfew(&f, clock_at(12, 0)));
-}
-
-static void test_records_curfew_other_windows(void)
-{
-    flap_t f = make_records(true);
-    f.st.hub_curfew = 1;
-    CHECK(flap_set_curfew_window(&f, 1, "12:00-13:30") && flap_set_curfew_window(&f, 3, "23:00-01:00"));
-    CHECK(f.cfg.extra[0].on && !f.cfg.extra[1].on && f.cfg.extra[2].on && f.cfg_dirty);
-    CHECK(flap_in_curfew(&f, clock_at(12, 30)) && !flap_in_curfew(&f, clock_at(13, 30)));
-    CHECK(flap_in_curfew(&f, clock_at(23, 30)) && flap_in_curfew(&f, clock_at(0, 30)));
-    CHECK(!flap_in_curfew(&f, clock_at(8, 0)));
-    // the text kept in the configuration, and back
-    char text[48];
-    flap_format_curfew_extra(&f.cfg, text, sizeof text);
-    CHECK(!strcmp(text, "12:00-13:30,,23:00-01:00"));
-    CHECK(flap_parse_curfew_extra(text, &f.cfg) && f.cfg.extra[2].on);
-    // a text which is not windows is refused
-    flap_cfg_t probe = f.cfg;
-    CHECK(!flap_parse_curfew_extra("12:00-13:30,x", &probe) && !flap_parse_curfew_extra("1,2,3,4", &probe));
-    CHECK(!flap_parse_curfew_extra("12:00-13:30,,,", &probe));
-    CHECK(flap_set_curfew_window(&f, 1, "") && flap_set_curfew_window(&f, 3, "") &&
-          !flap_in_curfew(&f, clock_at(12, 30)));
-    // one window at a time, the first being the main times
-    CHECK(flap_set_curfew_window(&f, 0, "20:15-06:45") && f.cfg.fallback_lock_min == 20 * 60 + 15 &&
-          f.cfg.fallback_unlock_min == 6 * 60 + 45);
-    CHECK(flap_set_curfew_window(&f, 2, "12:00-13:00") && f.cfg.extra[1].on);
-    CHECK(!flap_set_curfew_window(&f, 1, "12:00") &&
-          !flap_set_curfew_window(&f, 4, "12:00-13:00") && !flap_set_curfew_window(&f, 1, "25:00-13:00"));
-    flap_format_curfew_window(&f.cfg, 0, text, sizeof text);
-    CHECK(!strcmp(text, "20:15-06:45"));
-    flap_format_curfew_window(&f.cfg, 2, text, sizeof text);
-    CHECK(!strcmp(text, "12:00-13:00"));
-    CHECK(flap_set_curfew_window(&f, 2, "") && !f.cfg.extra[1].on);
-    flap_format_curfew_window(&f.cfg, 2, text, sizeof text);
-    CHECK(!text[0]);
-    // the first window may be empty: it is then never in, and shown as nothing
-    CHECK(flap_set_curfew_window(&f, 0, "") && f.cfg.fallback_lock_min == f.cfg.fallback_unlock_min);
-    flap_format_curfew_window(&f.cfg, 0, text, sizeof text);
-    CHECK(!text[0] && !flap_in_curfew(&f, clock_at(20, 0)));
-    // only a flap using records has no first window
-    flap_t plain = make(true, false);
-    CHECK(!flap_set_curfew_window(&plain, 0, "") && plain.cfg.fallback_lock_min != plain.cfg.fallback_unlock_min);
-    // the flap keeps nothing of them when it has no record key
-    f.st.records.key.valid = 0;
-    f.cfg.extra[0].on = true;
-    f.cfg.extra[0].lock_min = 12 * 60;
-    f.cfg.extra[0].unlock_min = 13 * 60;
-    CHECK(!flap_in_curfew(&f, clock_at(12, 30)));
-}
-
-static void test_records_curfew_ends(void)
-{
-    // a lock mode chosen by hand ends it
-    flap_t f = make_records(true);
-    flap_request_curfew(&f, true, 0);
-    flap_tick(&f, clock_at(20, 0), 100);
-    confirm(&f, REC_KEEP_IN, UTC + 5, 5000);
-    flap_request_lock(&f, FLAP_LOCK_KEEP_OUT, 10000);
-    CHECK(!flap_curfew_enabled(&f) && sent_value(&f) == REC_KEEP_OUT);
-    confirm(&f, REC_KEEP_OUT, UTC + 15, 15000);
-    flap_tick(&f, clock_at(21, 0), 100000);
-    CHECK(spy.records == 2 && flap_reported_lock(&f) == FLAP_LOCK_KEEP_OUT);
-
-    // turning it off unlocks the flap
-    flap_request_curfew(&f, true, 200000);
-    flap_tick(&f, clock_at(21, 0), 200100);
-    confirm(&f, REC_KEEP_IN, UTC + 205, 205000);
-    flap_request_curfew(&f, false, 210000);
-    CHECK(!flap_curfew_enabled(&f) && spy.records == 4 && sent_value(&f) == REC_UNLOCKED);
-
-    // without the key of the session it cannot be turned on
-    flap_t g = make_records(true);
-    g.st.records.key.hdr[1] ^= 1;
-    flap_request_curfew(&g, true, 0);
-    CHECK(!flap_curfew_enabled(&g) && strstr(g.cmd_status, "new session"));
-
-    // other flaps keep their own curfew
-    flap_t h = make(true, false);
-    flap_request_curfew(&h, true, 0);
-    CHECK(spy.locks == 1 && spy.last_lock == FLAP_LOCK_CURFEW && !h.st.hub_curfew);
-    flap_request_curfew(&h, false, 100000);
-    CHECK(spy.locks == 2 && spy.last_lock == FLAP_LOCK_UNLOCKED);
-}
 
 static void test_records_access_needs_the_place_of_the_chip(void)
 {
@@ -1930,88 +1708,8 @@ static void test_state_request(void)
     CHECK(!f.probe.pending);
 }
 
-// A report answering a state request of type REC_CURFEW: an acknowledgement record (11 bytes
-// from its own type byte) then the curfew record (52 bytes from its own, entries at byte 35),
-// enciphered throughout with key() past REC_KEY_LEN too, as if it were the deep key's own reach.
-static void curfew_memory_report(const rec_curfew_entry_t entries[4], uint8_t raw[80])
-{
-    rec_key_t zero = { .valid = 1 };
-    uint8_t cmd[REC_CURFEW_LEN];
-    rec_build_curfew(&zero, NULL, 1, UTC, entries, cmd);
-    uint8_t plain[80] = { 0 };
-    plain[4] = 80 - 2;
-    plain[6] = 11;
-    plain[18] = 52;
-    plain[19] = REC_CURFEW;
-    rec_pack_time(UTC + 5, plain + 23);
-    plain[33] = 0x07;
-    memcpy(plain + 35, cmd + 22, 36);
-    raw[0] = 0x01;
-    raw[1] = 0x55;
-    memcpy(raw + 2, HDR, 2);
-    for (size_t i = 4; i < 80; i++) raw[i] = (uint8_t)(plain[i] ^ key((int)i));
-    raw[5] = 0x42;
-}
 
-static void test_resolve_curfew_key(void)
-{
-    flap_t f = make_records(true);
-    f.utc = UTC;
-    rec_curfew_entry_t entries[4] = {
-        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
-        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
-        { .start_hour = 2, .start_min = 30, .end_hour = 2, .end_min = 45, .on = false },
-        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
-    };
 
-    // jumps straight to the entries from the command key alone: no deep key needed up front
-    spy.backgrounds = 0;
-    flap_resolve_curfew_key(&f, entries, 0);
-    CHECK(spy.backgrounds == 1 && f.curfew_resolve.pending && strstr(f.curfew_resolve.status, "reading"));
-
-    uint8_t raw[80];
-    curfew_memory_report(entries, raw);
-    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
-    CHECK(!f.curfew_resolve.pending);
-    CHECK(f.st.records.deep.valid && f.st.records.deep.entries_at == 35 && f.st.records.deep.entries_known == 36);
-    CHECK(f.st.records.deep.reach == 35);    // the command key's, then the report's header
-    CHECK(strstr(f.curfew_resolve.status, "36"));
-    // read straight back with the key just extended
-    CHECK(f.curfew_read.got);
-    for (int i = 0; i < 4; i++) {
-        CHECK(f.curfew_read.reach[i] == 9);
-        CHECK(f.curfew_read.entries[i].on == entries[i].on);
-        CHECK(f.curfew_read.entries[i].start_min == entries[i].start_min);
-    }
-    // the probe stays open a minute for further answers: wait it out before asking again
-    flap_tick(&f, utc_at(UTC + 70), 5000 + 61000);
-    CHECK(!f.probe.pending);
-
-    // run again with the same, now fully known, entries: nothing more to solve
-    flap_resolve_curfew_key(&f, entries, 70000);
-    curfew_memory_report(entries, raw);
-    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 75), 75000);
-    CHECK(strstr(f.curfew_resolve.status, "nothing more"));
-    flap_tick(&f, utc_at(UTC + 140), 70000 + 61000);
-    CHECK(!f.probe.pending);
-
-    // a wrong table disagrees with what the flap already confirmed
-    rec_curfew_entry_t wrong[4];
-    memcpy(wrong, entries, sizeof wrong);
-    wrong[0].start_min = 59;
-    flap_resolve_curfew_key(&f, wrong, 140000);
-    curfew_memory_report(entries, raw);
-    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 145), 145000);
-    CHECK(strstr(f.curfew_resolve.status, "wrong table"));
-    flap_tick(&f, utc_at(UTC + 210), 140000 + 61000);
-    CHECK(!f.probe.pending);
-
-    // no answer from the flap in time
-    flap_resolve_curfew_key(&f, entries, 210000);
-    CHECK(f.curfew_resolve.pending);
-    flap_tick(&f, utc_at(UTC + 280), 210000 + 61000);
-    CHECK(!f.curfew_resolve.pending && strstr(f.curfew_resolve.status, "no answer"));
-}
 
 
 static void test_set_time_failures(void)
@@ -2182,9 +1880,9 @@ static void test_records_read_direction_is_not_questioned(void)
 {
     flap_t f = make_records(true);
     CHECK(flap_parse_chips(NUMBERS, &f.cfg));
-    flap_set_curfew_times(&f, 12 * 60, 13 * 60);     // the passages come within these times
+    f.curfew_read.entries[0] = (rec_curfew_entry_t){ .start_hour = 12, .end_hour = 13, .on = true };
+    f.curfew_read.got = true;
     f.st.lock_mode = FLAP_LOCK_KEEP_IN;
-    f.st.hub_curfew = 1;
     feed_passage(&f, 1, BLANK, 0x0202, 1000);
     feed_passage(&f, 2, LUNA, REC_WENT_OUT, 2000);
     CHECK(f.st.last_event.dir == FLAP_DIR_OUT && f.st.location[0] == FLAP_LOC_OUTSIDE);
@@ -2320,23 +2018,6 @@ static void test_only_the_current_state_loads(void)
     CHECK(f.st.active == 3 && f.st.lock_mode == FLAP_LOCK_UNLOCKED);
     flap_init(&f, &cfg, &OPS, NULL);
     CHECK(f.st.active == -1 && f.st.lock_mode == FLAP_LOCK_UNKNOWN);
-}
-
-// A request waits for an answer of the session of its key: once the flap is in another, it stops
-// waiting and tells why, instead of failing a minute later with no answer.
-static void test_request_dropped_when_the_session_changes(void)
-{
-    flap_t f = make_records(true);
-    f.utc = UTC;
-    rec_curfew_entry_t entries[4] = { { 0 } };
-    flap_resolve_curfew_key(&f, entries, 0);
-    CHECK(f.probe.pending && f.curfew_resolve.pending);
-    flap_tick(&f, utc_at(UTC + 1), 1000);
-    CHECK(f.probe.pending && f.curfew_resolve.pending);    // same session: still waited for
-    f.st.sessions[f.st.active].hdr[0] ^= 1;                // the flap now is in another one
-    flap_tick(&f, utc_at(UTC + 5), 5000);
-    CHECK(!f.probe.pending && !f.curfew_resolve.pending);
-    CHECK(strstr(f.curfew_resolve.status, "session changed"));
 }
 
 // The deep key is kept with the command key of its session, across a restart.
@@ -2526,51 +2207,6 @@ static void test_garbage_frames_are_safe(void)
 
 // The chained write: reads the curfew in the session, and only once the key reaches all four
 // windows writes what was asked, once -- or gives up if the reading is not the windows given.
-static void test_chained_curfew_write(void)
-{
-    flap_t f = make_records(true);
-    f.utc = UTC;
-    rec_curfew_entry_t entries[4] = {
-        { .start_hour = 1, .start_min = 5, .end_hour = 6, .end_min = 10, .on = true },
-        { .start_hour = 0, .start_min = 0, .end_hour = 0, .end_min = 0, .on = false },
-        { .start_hour = 2, .start_min = 30, .end_hour = 2, .end_min = 45, .on = false },
-        { .start_hour = 23, .start_min = 59, .end_hour = 12, .end_min = 31, .on = true },
-    };
-    rec_curfew_entry_t wanted[4];
-    memcpy(wanted, entries, sizeof wanted);
-    wanted[1] = (rec_curfew_entry_t){ .start_hour = 8, .start_min = 0, .end_hour = 9, .end_min = 0, .on = true };
-    wanted[3].on = false;    // windows that overlap are refused
-
-    // without the windows the flap holds, nothing starts
-    flap_write_curfew_chained(&f, wanted, 0);
-    CHECK(!f.curfew_chain.active && strstr(f.curfew_write.status, "resolve"));
-
-    flap_resolve_curfew_key(&f, entries, 0);
-    uint8_t raw[80];
-    curfew_memory_report(entries, raw);
-    flap_handle_frame(&f, raw, sizeof raw, utc_at(UTC + 5), 5000);
-    flap_tick(&f, utc_at(UTC + 70), 5000 + 61000);
-
-    // the key already covers all four windows: written at once, on the first tick
-    int before = spy.records;
-    flap_write_curfew_chained(&f, wanted, 70000);
-    CHECK(f.curfew_chain.active);
-    flap_tick(&f, utc_at(UTC + 71), 71000);
-    CHECK(!f.curfew_chain.active && f.curfew_write.pending && spy.records == before + 1);
-
-    // a key covering nothing yet: asks for a reading, then waits and gives up after ten minutes
-    flap_t g = make_records(true);
-    g.utc = UTC;
-    flap_resolve_curfew_key(&g, entries, 0);
-    flap_tick(&g, utc_at(UTC + 70), 61000);    // that reading times out
-    flap_write_curfew_chained(&g, wanted, 100000);
-    before = spy.records;
-    flap_tick(&g, utc_at(UTC + 100), 101000);
-    CHECK(g.curfew_chain.active && !g.curfew_write.pending && spy.records >= before);
-    flap_tick(&g, utc_at(UTC + 800), 100000 + 10 * 60 * 1000 + 1);
-    CHECK(!g.curfew_chain.active && strstr(g.curfew_write.status, "ten minutes"));
-}
-
 int main(void)
 {
     test_learns_key_and_pushes_after_parity();
@@ -2584,12 +2220,7 @@ int main(void)
     test_16b_battery_updates_lock();
     test_curfew_schedule_and_telemetry();
     test_state_request();
-    test_resolve_curfew_key();
-    test_chained_curfew_write();
-    test_records_curfew_other_windows();
     test_command_status_failures();
-    test_curfew_written_into_the_flap();
-    test_curfew_write_failures();
     test_lock_refused_without_verified_key();
     test_in_out_looked_in();
     test_toggle_on_in();
@@ -2624,10 +2255,6 @@ int main(void)
     test_records_lock_is_sent_and_confirmed();
     test_records_lock_refusals();
     test_records_locked_and_repeated_requests();
-    test_records_curfew_applied_by_the_hub();
-    test_curfew_times_changed_while_running();
-    test_records_have_no_curfew_but_that_of_the_hub();
-    test_records_curfew_ends();
     test_records_access_needs_the_place_of_the_chip();
     test_records_keep_out_and_locked_for_one_pet();
     test_records_other_flaps_are_unchanged();
@@ -2654,7 +2281,6 @@ int main(void)
     test_records_battery();
     test_only_the_current_state_loads();
     test_deep_key_is_saved();
-    test_request_dropped_when_the_session_changes();
     test_solve_further_from_a_capture();
     test_solve_further_accepts_a_longer_report();
     test_solve_further_needs_the_whole_triplet();

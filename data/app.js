@@ -140,9 +140,6 @@ function showCurfew(s, ready) {
     button.classList.toggle('active', enabled);
     setText('curfew-state', enabled ? 'on' : 'off');
     setText('curfew-summary', `· ${enabled ? 'on' : 'off'}`);
-    setText('curfew-note', `The flap keeps its own curfew: saving writes these times into it${
-        flap ? ` (it has ${flap.lock_at} to ${flap.unlock_at})` : ''}.`);
-    document.getElementById('curfew-note').hidden = false;
 }
 
 // <input type=time> needs a zero-padded hour too, or the browser drops the value.
@@ -151,14 +148,10 @@ const timeValue = t => t
 
 // The curfew of a flap using records, read and written directly in its own memory
 // (rec_read_curfew, rec_build_curfew): the table is both the display of the last reading and
-// the form of what to write. verified[i] (curfew_write.verified) is whether window i would be
-// written with the flap's real keystream rather than a guess past byte 24 -- see
-// rec_curfew_entry_verified: a guessed window may be rejected, or applied with a wrong real
-// time, by the flap.
+// the form of what to write.
 function showCurfewMemory(s) {
     const form = document.getElementById('curfew-memory-controls');
     form.hidden = !s.command_key;
-    document.getElementById('curfew-memory-note').hidden = !s.command_key;
     if (!s.command_key) return;
     const windows = s.curfew_memory ?? [null, null, null, null];
     // a window not fully read (reach < 9, "on" null) is shown blank/off here: writing now would
@@ -173,20 +166,10 @@ function showCurfewMemory(s) {
             form.elements[`wo${i}`].checked = !!w?.on;
         });
     }
-    const verified = s.curfew_write?.verified ?? [false, false, false, false];
-    document.querySelectorAll('#curfew-memory-table tbody tr').forEach((row, i) => {
-        row.lastElementChild.textContent = verified[i] ? 'verified' : 'guessed';
-    });
     const ready = !!s.command_key.ready;
     document.getElementById('curfew-memory-read-button').disabled = !ready;
     document.getElementById('curfew-memory-write-button').disabled = !ready;
     setText('curfew-memory-status', s.curfew_write?.status ?? s.curfew_read_status ?? '');
-    setText('curfew-memory-note',
-        'Start, end and on are the flap\'s own curfew entries (type 0x12): read automatically once ' +
-        'the key is ready, so editing one window keeps the others. A "guessed" window\'s real time is ' +
-        'not known past byte 24 of the command: the flap may reject it, or apply a different time than ' +
-        'the one typed in.');
-    document.getElementById('curfew-memory-note').hidden = false;
     const used = windows.filter(w => w?.on !== null && w?.on !== undefined).length;
     setText('curfew-summary', `· ${used} window${used === 1 ? '' : 's'} read`);
     // fetched once, not a form submission: the table then fills in on its own at the next
@@ -295,7 +278,7 @@ function showControls(s) {
     showCurfew(s, ready);
     // key assignment
     document.getElementById('assign-controls').hidden = !s.session;
-    document.getElementById('assign-button').disabled = s.key_assign_busy;
+    document.getElementById('assign-button').disabled = false;
     setText('assign-state', s.key_assign ?? '');
     // only a flap using records tells its chips
     document.getElementById('chip-controls').hidden = !s.command_key;

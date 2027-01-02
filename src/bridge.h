@@ -36,16 +36,12 @@ void bridge_label_passage(uint32_t passage, flap_dir_t dir);
 void bridge_add_pet(const uint8_t number[FLAP_CHIP_LEN], const char *name);
 // Renames a pet; an empty name forgets it (flap_rename_pet).
 void bridge_rename_pet(int slot, const char *name);
-// The curfew times, in minutes of the day (flap_set_curfew_times); write: also into a flap
-// keeping its own curfew (flap_write_curfew).
-void bridge_set_curfew_times(uint16_t lock_min, uint16_t unlock_min, bool write);
 // Sets the location of a pet by hand: FLAP_LOC_INSIDE or FLAP_LOC_OUTSIDE, see flap_set_pet_location.
 void bridge_set_pet_location(int slot, int location);
-// Commands to the flap: a FLAP_LOCK_* mode, the curfew, and what a pet may do. Their
-// failure is reported like that of an MQTT command.
+// Commands to the flap: a FLAP_LOCK_* mode and what a pet may do. Their failure is reported
+// like that of an MQTT command.
 void bridge_set_lock(int mode);
-void bridge_set_curfew(bool on);
-// One curfew window, 0 = the first one, see flap_set_curfew_window.
+// One curfew window, 0..3; "HH:MM-HH:MM" or "" to clear.
 void bridge_set_curfew_window(int n, const char *text);
 // Sets the access of a pet (FLAP_ACCESS_*).
 void bridge_set_pet_access(int slot, int access);

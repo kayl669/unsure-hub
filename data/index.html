@@ -58,16 +58,16 @@
             <form method="POST" action="/command" id="curfew-memory-controls" hidden>
                 <div class="table-scroll">
                     <table class="pets" id="curfew-memory-table">
-                        <thead><tr><th>Window</th><th>Start</th><th>End</th><th>On</th><th></th></tr></thead>
+                        <thead><tr><th>Window</th><th>Start</th><th>End</th><th>On</th></tr></thead>
                         <tbody>
                             <tr><td>0</td><td><input type="time" name="ws0"></td><td><input type="time" name="we0"></td>
-                                <td><input type="checkbox" name="wo0"></td><td class="muted"></td></tr>
+                                <td><input type="checkbox" name="wo0"></td></tr>
                             <tr><td>1</td><td><input type="time" name="ws1"></td><td><input type="time" name="we1"></td>
-                                <td><input type="checkbox" name="wo1"></td><td class="muted"></td></tr>
+                                <td><input type="checkbox" name="wo1"></td></tr>
                             <tr><td>2</td><td><input type="time" name="ws2"></td><td><input type="time" name="we2"></td>
-                                <td><input type="checkbox" name="wo2"></td><td class="muted"></td></tr>
+                                <td><input type="checkbox" name="wo2"></td></tr>
                             <tr><td>3</td><td><input type="time" name="ws3"></td><td><input type="time" name="we3"></td>
-                                <td><input type="checkbox" name="wo3"></td><td class="muted"></td></tr>
+                                <td><input type="checkbox" name="wo3"></td></tr>
                         </tbody>
                     </table>
                 </div>
@@ -79,7 +79,6 @@
                     <span class="muted" id="curfew-memory-status"></span>
                 </div>
             </form>
-            <p class="muted" id="curfew-memory-note" hidden></p>
             <!-- a flap keeping its own curfew in registers: unchanged, one window, written as
                  soon as it is saved -->
             <form method="POST" action="/command" id="curfew-controls" hidden>
@@ -100,7 +99,6 @@
                 </div>
                 <div class="controls" id="curfew-save"><button type="submit" class="btn btn-light btn-small">Save times</button></div>
             </form>
-            <p class="muted" id="curfew-note" hidden></p>
         </details>
     </section>
     <section class="card">

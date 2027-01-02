@@ -449,7 +449,7 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
         char ka[96];
         flap_assign_status(f, ka, sizeof ka);
         if (ka[0]) cJSON_AddStringToObject(o, "key_assign", ka);
-        cJSON_AddBoolToObject(o, "key_assign_busy", flap_assign_busy(f));
+        cJSON_AddBoolToObject(o, "key_assign_busy", false);
     }
     bridge_add_opt_string(o, "time_set", f->time_set.status);
     if (f->record_clock.flap_utc) {
@@ -468,69 +468,48 @@ static void send_status(json_stream_t *js, const bridge_status_t *s)
     cJSON *clock = cJSON_AddObjectToObject(o, "flap_clock");
     bridge_add_opt_string(clock, "synced_at", f->clock.synced ? f->clock.synced_at : NULL);
     cJSON_AddBoolToObject(clock, "key_proven", flap_key_proven(f));
-    cJSON_AddStringToObject(o, "lock_mode", flap_lock_name(flap_reported_lock(f)));
+    cJSON_AddStringToObject(o, "lock_mode", flap_lock_name(f->st.lock_mode));
     cJSON_AddStringToObject(o, "flap_mode", flap_lock_name(f->st.lock_mode));
     cJSON_AddStringToObject(o, "command_status", f->cmd_status);
     json_flush(js);
     cJSON *curfew = cJSON_AddObjectToObject(o, "curfew");
-    cJSON_AddBoolToObject(curfew, "enabled", flap_curfew_enabled(f));
-    add_hhmm(curfew, "lock_at", f->cfg.fallback_lock_min);
-    add_hhmm(curfew, "unlock_at", f->cfg.fallback_unlock_min);
-    cJSON *more = cJSON_AddArrayToObject(curfew, "more");    // the other windows, null when unused
-    for (int i = 0; i < FLAP_CURFEW_EXTRA; i++) {
-        if (!f->cfg.extra[i].on) {
-            cJSON_AddItemToArray(more, cJSON_CreateNull());
-            continue;
-        }
-        cJSON *w = cJSON_CreateObject();
-        add_hhmm(w, "lock_at", f->cfg.extra[i].lock_min);
-        add_hhmm(w, "unlock_at", f->cfg.extra[i].unlock_min);
-        cJSON_AddItemToArray(more, w);
-    }
-    if (f->st.curfew.valid) {    // the times the flap keeps itself
-        cJSON *own = cJSON_AddObjectToObject(curfew, "flap");
-        add_hhmm(own, "lock_at", f->st.curfew.lock_min);
-        add_hhmm(own, "unlock_at", f->st.curfew.unlock_min);
-    } else {
-        cJSON_AddNullToObject(curfew, "flap");
+    cJSON_AddBoolToObject(curfew, "enabled", f->st.flap_curfew == FLAP_CURFEW_LOCKED);
+    if (f->st.curfew.valid) {
+        add_hhmm(curfew, "lock_at", f->st.curfew.lock_min);
+        add_hhmm(curfew, "unlock_at", f->st.curfew.unlock_min);
     }
     json_flush(js);
-    if (f->curfew_read.got) {    // rec_read_curfew's result of the last state 0x12 answered
+    if (f->curfew_read.got || f->st.curfew_entries_valid) {
         cJSON *mem = cJSON_AddArrayToObject(o, "curfew_memory");
         for (int i = 0; i < 4; i++) {
-            rec_curfew_entry_t shown = f->curfew_read.entries[i];
-            rec_curfew_shift(&shown, bridge_utc_offset_min());    // UTC on the air, local here
-            const rec_curfew_entry_t *e = &shown;
-            uint8_t reach = f->curfew_read.reach[i];
+            rec_curfew_entry_t shown = f->curfew_read.got
+                ? f->curfew_read.entries[i] : f->st.curfew_entries[i];
+            rec_curfew_shift(&shown, bridge_utc_offset_min());
+            uint8_t reach = f->curfew_read.got ? f->curfew_read.reach[i] : 9;
             cJSON *w = cJSON_CreateObject();
             cJSON_AddNumberToObject(w, "reach", reach);
             if (reach >= 2) {
                 cJSON *start = cJSON_AddObjectToObject(w, "start");
-                cJSON_AddNumberToObject(start, "hour", e->start_hour);
-                cJSON_AddNumberToObject(start, "minute", e->start_min);
+                cJSON_AddNumberToObject(start, "hour", shown.start_hour);
+                cJSON_AddNumberToObject(start, "minute", shown.start_min);
             } else {
                 cJSON_AddNullToObject(w, "start");
             }
             if (reach >= 6) {
                 cJSON *end = cJSON_AddObjectToObject(w, "end");
-                cJSON_AddNumberToObject(end, "hour", e->end_hour);
-                cJSON_AddNumberToObject(end, "minute", e->end_min);
+                cJSON_AddNumberToObject(end, "hour", shown.end_hour);
+                cJSON_AddNumberToObject(end, "minute", shown.end_min);
             } else {
                 cJSON_AddNullToObject(w, "end");
             }
-            if (reach >= 9) cJSON_AddBoolToObject(w, "on", e->on);
+            if (reach >= 9) cJSON_AddBoolToObject(w, "on", shown.on);
             else cJSON_AddNullToObject(w, "on");
             cJSON_AddItemToArray(mem, w);
         }
-    } else {
-        cJSON_AddNullToObject(o, "curfew_memory");
     }
     json_flush(js);
     bridge_add_opt_string(o, "curfew_read_status", f->curfew_read.status);
-    // whether writing window i now would use its real keystream, not a guess (flap.h)
     cJSON *write = cJSON_AddObjectToObject(o, "curfew_write");
-    cJSON *verified = cJSON_AddArrayToObject(write, "verified");
-    for (int i = 0; i < 4; i++) cJSON_AddItemToArray(verified, cJSON_CreateBool(flap_curfew_entry_verified(f, i)));
     bridge_add_opt_string(write, "status", f->curfew_write.status);
     json_flush(js);
     if (f->st.battery.valid) {
@@ -1129,21 +1108,16 @@ static esp_err_t command_post(httpd_req_t *r)
     } else if (form_get(body, "lock_at", value, sizeof value, &too_long)) {
         uint16_t lo, hi;
         form_get(body, "unlock_at", unlock_at, sizeof unlock_at, &too_long);
-        // no first window: both empty, for a flap using records (the hub refuses it for another)
         if (!value[0] && !unlock_at[0]) lo = hi = 0;
         else if (!flap_parse_hhmm(value, &lo) || !flap_parse_hhmm(unlock_at, &hi))
             return message(r, "400 Bad Request", "Invalid request", "Curfew times must be HH:MM.", 0);
         bool pressed = form_get(body, "curfew", value, sizeof value, &too_long);
         bool on = pressed && !strcmp(value, "on");
         if ((ok = !pressed || on || !strcmp(value, "off"))) {
-            // saving the times, or turning the curfew on, also writes them into the flap
-            bridge_set_curfew_times(lo, hi, !pressed || on);
-            if (pressed) bridge_set_curfew(on);
+            char window[16] = "";
+            if (on && (lo != hi)) snprintf(window, sizeof window, "%02u:%02u-%02u:%02u", lo / 60, lo % 60, hi / 60, hi % 60);
+            bridge_set_curfew_window(0, window);
         }
-    } else if (form_get(body, "curfew", value, sizeof value, &too_long)) {
-        // the button alone, the table of times being hidden: the times kept are used
-        bool on = !strcmp(value, "on");
-        if ((ok = on || !strcmp(value, "off"))) bridge_set_curfew(on);
     } else {
         char choice[12] = "";
         if (form_get(body, "pet", value, sizeof value, &too_long) &&
